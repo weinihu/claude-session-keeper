@@ -149,6 +149,9 @@ final class Model: ObservableObject {
         if firstRun && env["CSV_VAULT"] == nil {
             let (_, out) = await python(["install-agent"])
             append(out)
+        } else if env["CSV_VAULT"] == nil {
+            // older background jobs looked once a minute; swap in the one that watches every few seconds
+            _ = await python(["upgrade-agent"])
         }
     }
 

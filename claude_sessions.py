@@ -1068,7 +1068,52 @@ def trim_log(limit=512 * 1024):
         pass
 
 
+WATCH_STEP = 3          # seconds between quick looks while the background job keeps watching
+WAIT_RECHECK = 15       # while a restore waits for a running chat, look again this often
+
+
+def _watch_signature():
+    """Cheap to read: who is signed in, and which account folders exist."""
+    return (current_account(), tuple(sorted(f"{a}/{o}" for a, o, _ in account_dirs())))
+
+
 def cmd_auto(args):
+    """One full pass, then (with --watch N) keep looking every few seconds for N seconds.
+
+    The scheduler only starts the job once a minute; watching in between means an account
+    switch is noticed within seconds instead of up to a minute later."""
+    _auto_pass(args)
+    watch = getattr(args, "watch", 0) or 0
+    end = time.time() + watch
+    try:
+        sig = _watch_signature()
+    except Exception:
+        sig = None
+    last_pass = time.time()
+    while time.time() + WATCH_STEP < end:
+        time.sleep(WATCH_STEP)
+        try:
+            now = _watch_signature()
+            waiting = (load_json(STATE_FILE, {}) or {}).get("waitingFor")
+        except Exception:
+            continue
+        if now == sig and not (waiting and time.time() - last_pass >= WAIT_RECHECK):
+            continue
+        if now[0] != (sig or (None,))[0]:
+            time.sleep(2)   # let Claude finish writing the new account's lists
+        try:
+            _auto_pass(args)
+        except Exception as e:
+            print(f"auto: {e}")
+        sys.stdout.flush()
+        try:
+            sig = _watch_signature()
+        except Exception:
+            sig = now
+        last_pass = time.time()
+
+
+def _auto_pass(args):
     """备份；如果发现换了账号、而且新账号缺对话，就打开图形界面问要不要恢复。"""
     if locked():
         return
@@ -1692,7 +1737,7 @@ LIVE_STATUS = os.path.join(VAULT, "live-status.json")
 USAGE_URL = os.environ.get("CSV_USAGE_URL") or "https://api.anthropic.com/api/oauth/usage"
 LIVE_INTERVAL = 10 * 60 * 1000
 LIVE_DAILY_CAP = 60
-TOOL_VERSION = "1.2.1"
+TOOL_VERSION = "1.2.2"
 
 
 def _cli_credentials():
@@ -1965,6 +2010,30 @@ else:
     LOG_PATH = os.path.join(HOME, "Library", "Logs", "claude-session-vault.log")
 
 
+AGENT_WATCH = 55   # the once-a-minute job keeps watching this long, so switches show up within seconds
+
+
+def agent_needs_upgrade():
+    """Installed by an older version that only looked once a minute."""
+    if IS_WINDOWS:
+        try:
+            r = subprocess.run(["schtasks", "/Query", "/TN", AGENT_TASK_NAME, "/XML"],
+                               capture_output=True, text=True, timeout=10)
+            return r.returncode == 0 and "--watch" not in r.stdout
+        except (OSError, subprocess.SubprocessError):
+            return False
+    try:
+        with open(AGENT_PLIST) as f:
+            return "--watch" not in f.read()
+    except OSError:
+        return False
+
+
+def cmd_upgrade_agent(args):
+    if agent_needs_upgrade():
+        cmd_install_agent(argparse.Namespace(seconds=60))
+
+
 def agent_installed():
     if IS_WINDOWS:
         try:
@@ -1992,7 +2061,7 @@ def cmd_install_agent(args):
             sys.exit(T("找不到 Claude 的会话数据目录。请先在 Windows 版界面里选择 Claude 数据文件夹。",
                        "Claude session data was not found. Choose the Claude data folder in the Windows app first."))
         minutes = max(1, (seconds + 59) // 60)
-        task = subprocess.list2cmdline(_core_task_command(["auto"]))
+        task = subprocess.list2cmdline(_core_task_command(["auto", "--watch", str(AGENT_WATCH)]))
         os.makedirs(os.path.dirname(LOG_PATH), exist_ok=True)
         subprocess.run([
             "schtasks", "/Create", "/SC", "MINUTE", "/MO", str(minutes),
@@ -2001,8 +2070,8 @@ def cmd_install_agent(args):
         if not os.path.exists(STATE_FILE):
             write_json(STATE_FILE, {"lastAccount": current_account(),
                                     "folders": sorted(f"{a}/{o}" for a, o, _ in account_dirs())})
-        print(T(f"已开启 Windows 登录期间的后台备份：每 {minutes} 分钟一次",
-                f"Windows background backup enabled (every {minutes} minute(s) while signed in)"))
+        print(T("已开启 Windows 登录期间的后台备份 + 换号检测：换号几秒内就会发现",
+                "Windows background backup + switch detection on: a switch is noticed within seconds"))
         return
     script = os.path.join(VAULT, "claude_sessions.py")
     plist = f"""<?xml version="1.0" encoding="UTF-8"?>
@@ -2010,7 +2079,7 @@ def cmd_install_agent(args):
 <plist version="1.0"><dict>
   <key>Label</key><string>{AGENT_LABEL}</string>
   <key>ProgramArguments</key><array>
-    <string>/usr/bin/python3</string><string>{script}</string><string>auto</string>
+    <string>/usr/bin/python3</string><string>{script}</string><string>auto</string><string>--watch</string><string>{AGENT_WATCH}</string>
   </array>
   <key>StartInterval</key><integer>{seconds}</integer>
   <key>RunAtLoad</key><true/>
@@ -2033,7 +2102,7 @@ def cmd_install_agent(args):
     if not os.path.exists(STATE_FILE):
         write_json(STATE_FILE, {"lastAccount": current_account(),
                                 "folders": sorted(f"{a}/{o}" for a, o, _ in account_dirs())})
-    print(T(f"已开启后台自动备份 + 换号检测：每 {seconds} 秒一次", f"Auto backup + switch detection on (every {seconds}s)"))
+    print(T("已开启后台自动备份 + 换号检测：换号几秒内就会发现", "Auto backup + switch detection on: a switch is noticed within seconds"))
 
 
 def cmd_uninstall_agent(args):
@@ -2084,12 +2153,15 @@ def main():
     sp.add_argument("--force", action="store_true", help="立即读一次（忽略 5 分钟间隔）")
     sp.add_argument("--enable", choices=["on", "off"], help="开启或关闭精确模式")
     sp = sub.add_parser("auto", help="后台任务：备份 + 检测换号")
+    sp.add_argument("--watch", type=int, default=0,
+                    help="keep checking for an account switch every few seconds for this many seconds")
     sp.add_argument("--no-open", action="store_true", help="检测到换号时不打开界面（测试用）")
     sub.add_parser("uninstall-agent", help="卸载后台定时自动备份")
+    sub.add_parser("upgrade-agent", help="older background job → the one that watches every few seconds")
     sub.add_parser("notify-test", help="发一条示例提醒")
     args = p.parse_args()
     {"backup": cmd_backup, "restore": cmd_restore, "sync": cmd_sync, "status": cmd_status,
-     "install-agent": cmd_install_agent, "uninstall-agent": cmd_uninstall_agent,
+     "install-agent": cmd_install_agent, "uninstall-agent": cmd_uninstall_agent, "upgrade-agent": cmd_upgrade_agent,
      "rollback": cmd_rollback, "auto": cmd_auto, "prune": cmd_prune, "usage": cmd_usage, "live": cmd_live,
      "notify-test": cmd_notify_test}[args.cmd](args)
 

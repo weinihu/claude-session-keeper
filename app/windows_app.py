@@ -24,7 +24,7 @@ APPDATA = Path(os.environ.get("APPDATA") or Path.home() / "AppData" / "Roaming")
 SETTINGS_DIR = APPDATA / "SessionKeeper"
 PATHS_FILE = SETTINGS_DIR / "paths.json"
 INSTALL_FILE = SETTINGS_DIR / "install.json"
-VERSION = "1.2.1"
+VERSION = "1.2.2"
 GITHUB_URL = "https://github.com/weinihu/claude-session-keeper"
 AD_URL = "https://tutu8.shop"
 
@@ -324,6 +324,9 @@ class App:
         self.root.after(50, self.pump)
         self.refresh()
         self.root.after(4000, self.poll)
+        if os.name == "nt" and not os.environ.get("CSV_VAULT"):
+            # an older background task only looked once a minute; swap in the one that watches every few seconds
+            threading.Thread(target=lambda: run_core(["upgrade-agent"], timeout=60), daemon=True).start()
 
     def pump(self):
         """Run callbacks queued by worker threads (Tk may only be touched from its own thread)."""

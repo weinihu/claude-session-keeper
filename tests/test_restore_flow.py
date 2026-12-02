@@ -94,6 +94,39 @@ class RestoreFlowTests(unittest.TestCase):
         return out
 
     # -- the flow ---------------------------------------------------------------------
+    def test_watch_notices_a_switch_within_seconds(self):
+        self.run_core("auto")                       # remember A
+        proc = subprocess.Popen([sys.executable, str(CORE), "auto", "--watch", "20"], env=self.env,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        try:
+            time.sleep(2)
+            self.sign_in("accB", "orgB")
+            switched_at = time.time()
+            p = self.vault / "pending-switch.json"
+            while not p.exists() and time.time() - switched_at < 15:
+                time.sleep(0.2)
+            self.assertTrue(p.exists(), "switch not noticed while watching")
+            self.assertLess(time.time() - switched_at, 8)
+            self.assertEqual(self.pending()["missing"], 3)
+            self.assertEqual(len(self.notes()), 1)
+        finally:
+            proc.wait(timeout=30)
+        self.assertEqual(proc.returncode, 0)
+        self.assertEqual(self.notes(), [])             # one switch, one reminder
+
+    def test_agent_upgrade_detects_old_job(self):
+        sys.path.insert(0, str(ROOT))
+        import importlib
+        from unittest import mock
+        with mock.patch.dict(os.environ, {k: v for k, v in self.env.items() if k.startswith("CSV_")}):
+            core = importlib.import_module("claude_sessions")
+        plist = Path(self.tmp.name) / "agent.plist"
+        core.AGENT_PLIST = str(plist)
+        plist.write_text("<string>auto</string>")
+        self.assertTrue(core.agent_needs_upgrade())
+        plist.write_text("<string>auto</string><string>--watch</string><string>55</string>")
+        self.assertFalse(core.agent_needs_upgrade())
+
     def test_switch_cycle(self):
         self.run_core("auto")                       # first run: remember the current state
         self.run_core("auto")
