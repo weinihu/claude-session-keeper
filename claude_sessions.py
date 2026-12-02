@@ -876,8 +876,9 @@ def _restore(args, vault=None):
     if args.target:
         targets = [("target", "target", args.target)]
     elif args.all:
-        targets = account_dirs()
         acc = current_account()
+        gone = removed_orgs()
+        targets = [d for d in account_dirs() if d[1] not in gone or d[0] == acc]
         if not any(d[0] == acc for d in targets):
             print(T(f"注意：当前账号 {str(acc)[:8]}… 还没有会话目录。请先在 Claude 里打开一次 Code 标签页，再恢复一次。",
                      f"Note: the current account {str(acc)[:8]}… has no session folder yet. Open the Code tab in Claude once, then restore again."))
@@ -1271,6 +1272,11 @@ def account_names():
     return load_json(ACCOUNTS_FILE, {}) or {}
 
 
+def removed_orgs():
+    """Orgs of accounts you removed in the app (chats are kept; they just stop showing up)."""
+    return {o for o, r in account_names().items() if isinstance(r, dict) and r.get("removed")}
+
+
 CLAUDE_JSON = os.environ.get("CSV_CLAUDE_JSON") or os.path.join(HOME, ".claude.json")
 CLAUDE_JSON_BACKUPS = os.environ.get("CSV_CLAUDE_JSON_BACKUPS") or os.path.join(HOME, ".claude", "backups")
 EVENTS_FILE = os.path.join(VAULT, "transcript-events.json")
@@ -1650,12 +1656,17 @@ def usage_data(now_ms=None):
             "samples": len(xs),
         })
     out.sort(key=lambda a: (not a["current"], (a["email"] or "~" + a["name"]).lower()))
+    # accounts you removed stay out of every list (the signed-in one always shows)
+    removed = [{"org": a["org"], "email": a["email"], "name": a["name"]}
+               for a in out if (names.get(a["org"]) or {}).get("removed") and not a["current"]]
+    gone = {a["org"] for a in removed}
+    out = [a for a in out if a["org"] not in gone]
     live = load_json(LIVE_STATUS, {}) or {}
     exact = {"enabled": bool(tool_config().get("exact_mode")), "ok": live.get("ok"), "error": live.get("error"),
              "detail": live.get("detail"), "email": live.get("email"), "org": live.get("org"),
              "lastOk": live.get("lastOk"), "autoOffAt": live.get("autoOffAt"),
              "lockedIp": _mask_ip((live.get("lock") or {}).get("ip")), "count": live.get("count", 0)}
-    return {"now": now, "current": current, "accounts": out, "source": USAGE_SRC, "exact": exact,
+    return {"now": now, "current": current, "accounts": out, "removed": removed, "source": USAGE_SRC, "exact": exact,
             "sourceFound": os.path.exists(USAGE_SRC)}
 
 
@@ -1704,6 +1715,20 @@ def cmd_usage(args):
         if not name.strip():
             names[org].pop("name", None)
         write_json(ACCOUNTS_FILE, names)
+    if args.remove or args.unremove:
+        org = args.remove or args.unremove
+        names = account_names()
+        rec = names.setdefault(org, {})
+        if args.remove:
+            rec["removed"] = True
+        else:
+            rec.pop("removed", None)
+        write_json(ACCOUNTS_FILE, names)
+        if not args.json:
+            who = rec.get("email") or org[:8]
+            print(T(f"已移除 {who}（对话不受影响）", f"Removed {who} (chats are kept)") if args.remove
+                  else T(f"已加回 {who}", f"Added back {who}"))
+            return
     data = usage_data()
     if args.json:
         print(json.dumps(data, ensure_ascii=False))
@@ -1737,7 +1762,7 @@ LIVE_STATUS = os.path.join(VAULT, "live-status.json")
 USAGE_URL = os.environ.get("CSV_USAGE_URL") or "https://api.anthropic.com/api/oauth/usage"
 LIVE_INTERVAL = 10 * 60 * 1000
 LIVE_DAILY_CAP = 60
-TOOL_VERSION = "1.2.2"
+TOOL_VERSION = "1.2.3"
 
 
 def _cli_credentials():
@@ -2148,6 +2173,8 @@ def main():
     sp = sub.add_parser("usage", help="各账号额度（5 小时 / 每周）")
     sp.add_argument("--json", action="store_true")
     sp.add_argument("--rename", nargs=2, metavar=("ORG", "NAME"), help="给账号起个名字")
+    sp.add_argument("--remove", metavar="ORG", help="remove an account from every list (chats are kept)")
+    sp.add_argument("--unremove", metavar="ORG", help="bring a removed account back")
     sp = sub.add_parser("live", help="精确模式：读取官方额度（需开启）")
     sp.add_argument("--json", action="store_true")
     sp.add_argument("--force", action="store_true", help="立即读一次（忽略 5 分钟间隔）")

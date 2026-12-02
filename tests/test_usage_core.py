@@ -67,6 +67,28 @@ class UsageCoreTests(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         return {a["org"]: a for a in json.loads(r.stdout)["accounts"]}
 
+    def core(self, *args):
+        r = subprocess.run([sys.executable, str(CORE), *args], env=self.env,
+                           capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout
+
+    def test_remove_and_add_back_an_account(self):
+        self.usage()                                        # learns the emails
+        self.core("usage", "--remove", "org-a")
+        data = json.loads(self.core("usage", "--json"))
+        self.assertEqual([a["org"] for a in data["accounts"]], ["org-b"])
+        self.assertEqual(data["removed"], [{"org": "org-a", "email": "a@example.com", "name": "a"}])
+        self.core("usage", "--remove", "org-b")             # the signed-in account always shows
+        self.assertIn("org-b", self.usage())
+        self.core("usage", "--unremove", "org-a")
+        self.core("usage", "--unremove", "org-b")
+        data = json.loads(self.core("usage", "--json"))
+        self.assertEqual({a["org"] for a in data["accounts"]}, {"org-a", "org-b"})
+        self.assertEqual(data["removed"], [])
+        names = json.loads((Path(self.env["CSV_VAULT"]) / "accounts.json").read_text())
+        self.assertEqual(names["org-a"]["email"], "a@example.com")   # nothing else was lost
+
     def test_emails_current_and_exact_weekly_reset(self):
         acc = self.usage()
         self.assertEqual(acc["org-a"]["email"], "a@example.com")

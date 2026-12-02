@@ -69,6 +69,15 @@ struct Usage: Decodable {
         var avatarText: String { email ?? (named ? name : "?") }
     }
     let accounts: [Account]
+    /// Accounts you removed: hidden everywhere until you add them back in Settings.
+    struct Removed: Decodable, Identifiable {
+        let org: String
+        let email: String?
+        let name: String
+        var id: String { org }
+        var title: String { email ?? name }
+    }
+    let removed: [Removed]?
     let sourceFound: Bool
     /// Opt-in exact mode: official numbers for the account Claude Code is signed in to.
     struct Exact: Decodable {
@@ -112,6 +121,8 @@ final class Model: ObservableObject {
     @Published var refreshing = false
     @Published var refreshedAt: Date?
     @Published var switchTarget: Usage.Account?
+    @Published var removeTarget: Usage.Account?
+    @Published var confirmRemove = false
     @Published var showSwitchGuide = false
     @Published var autoRestore = true
     @Published var notifySwitch = true
@@ -244,6 +255,23 @@ final class Model: ObservableObject {
         let text = renameText.trimmingCharacters(in: .whitespacesAndNewlines)
         _ = await python(["usage", "--rename", org, text])     // empty = delete the note
         showRename = false
+        await loadUsage()
+    }
+
+    func askRemove(_ a: Usage.Account) {
+        removeTarget = a
+        confirmRemove = true
+    }
+
+    func removeAccount() async {
+        guard let org = removeTarget?.org else { return }
+        _ = await python(["usage", "--remove", org])
+        removeTarget = nil
+        await loadUsage()
+    }
+
+    func unremoveAccount(_ org: String) async {
+        _ = await python(["usage", "--unremove", org])
         await loadUsage()
     }
 
@@ -813,8 +841,15 @@ struct ContentView: View {
             Button(L("打开 Claude", "Open Claude")) { m.openClaude() }
             Button(L("好的", "OK"), role: .cancel) {}
         } message: {
-            Text(L("邮箱已复制到剪贴板。\n\n1. 在 Claude 左下角点头像 → 退出登录\n2. 用这个邮箱登录（粘贴即可）\n3. 打开一次 Code 标签页\n\n本工具会在一分钟内自动弹窗，帮你把对话恢复到这个号。\n\n为了你的账号安全，本工具不保存、不调换任何登录凭证。",
-                   "The email is on your clipboard.\n\n1. In Claude, click your avatar (bottom left) → Log out\n2. Sign in with this email (just paste it)\n3. Open the Code tab once\n\nWithin a minute this app will offer to restore your chats to that account.\n\nFor your safety, this app never stores or swaps sign-in credentials."))
+            Text(L("邮箱已复制到剪贴板。\n\n1. 在 Claude 左下角点头像 → 退出登录\n2. 用这个邮箱登录（粘贴即可）\n3. 打开一次 Code 标签页\n\n本工具会在几秒内自动弹窗，帮你把对话恢复到这个号。\n\n为了你的账号安全，本工具不保存、不调换任何登录凭证。",
+                   "The email is on your clipboard.\n\n1. In Claude, click your avatar (bottom left) → Log out\n2. Sign in with this email (just paste it)\n3. Open the Code tab once\n\nWithin seconds this app will offer to restore your chats to that account.\n\nFor your safety, this app never stores or swaps sign-in credentials."))
+        }
+        .alert(L("移除 \(m.removeTarget?.title ?? "")？", "Remove \(m.removeTarget?.title ?? "")?"), isPresented: $m.confirmRemove) {
+            Button(L("移除", "Remove"), role: .destructive) { Task { await m.removeAccount() } }
+            Button(L("取消", "Cancel"), role: .cancel) {}
+        } message: {
+            Text(L("它会从总览和额度页消失，也不会再收到它的额度提醒。\n\n对话不会删除，Claude 里的账号也不受影响。以后再登录这个号，或在「设置 → 已移除的账号」里点「加回来」，就会重新显示。",
+                   "It disappears from Overview and Usage, and you won't get usage reminders for it.\n\nNo chats are deleted and nothing changes in Claude. Sign in with it again, or use Settings → Removed accounts → Add back, to show it again."))
         }
         .sheet(isPresented: $m.showRename) { noteSheet }
     }
@@ -1117,6 +1152,13 @@ struct ContentView: View {
         }
         .padding(.horizontal, Space.l).padding(.vertical, Space.m)
         .background(a.current ? brand.opacity(0.05) : .clear)
+        .contentShape(Rectangle())
+        .contextMenu {
+            Button(L("备注…", "Note…")) { m.startRename(a) }
+            if !a.current {
+                Button(L("移除账号…", "Remove account…"), role: .destructive) { m.askRemove(a) }
+            }
+        }
     }
 
     var activityCard: some View {
@@ -1236,9 +1278,18 @@ struct ContentView: View {
                                : L("重置时间未知 · 碰到一次每周限额后就能算准", "Reset time unknown until the weekly limit is hit once"))
                 HStack {
                     Text(a.updatedAt > 0 ? L("Claude 记录于 ", "Recorded ") + shortTime(a.updatedAt) : L("暂无用量记录", "No usage yet"))
-                        .font(.caption2).foregroundStyle(.tertiary)
+                        .font(.caption2).foregroundStyle(.tertiary).lineLimit(1)
                     Spacer()
                     if !a.current {
+                        Menu {
+                            Button(L("备注…", "Note…")) { m.startRename(a) }
+                            Button(L("移除账号…", "Remove account…"), role: .destructive) { m.askRemove(a) }
+                        } label: {
+                            Image(systemName: "ellipsis").font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(.secondary).frame(width: 24, height: 24)
+                        }
+                        .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                        .help(L("更多：备注、移除账号（对话不会删除）", "More: note, remove account (chats are kept)"))
                         Button { m.switchTo(a) } label: {
                             Label(L("切换到这个号", "Switch to this"), systemImage: "arrow.left.arrow.right")
                         }
@@ -1492,8 +1543,8 @@ struct ContentView: View {
             guideCard("2", L("换号：三步", "Switching accounts: three steps"), [
                 L("在「额度」或「概览」里，对要换的号点「切换」，邮箱会自动复制。", "In Usage or Overview, click Switch on the account you want — its email is copied for you."),
                 L("在 Claude 左下角点头像 → 退出登录，再用这个邮箱登录，打开一次 Code 标签页。", "In Claude: avatar (bottom left) → Log out, sign in with that email, open the Code tab once."),
-                L("一分钟内会弹出系统通知告诉你换到了哪个号、额度用了多少，然后倒数 10 秒把之前的对话恢复到这个号；想停下就点「取消」。如果有对话正在回复，会等它结束再恢复。",
-                  "Within a minute a notification tells you which account you're on and how much of it is used, then your chats are restored after a 10-second countdown — Cancel stops it. A chat that's still answering is never cut off."),
+                L("几秒内会弹出系统通知告诉你换到了哪个号、额度用了多少，然后倒数 10 秒把之前的对话恢复到这个号；想停下就点「取消」。如果有对话正在回复，会等它结束再恢复。",
+                  "Within seconds a notification tells you which account you're on and how much of it is used, then your chats are restored after a 10-second countdown — Cancel stops it. A chat that's still answering is never cut off."),
                 L("额度用到 90% 时也会提醒一次（可以在「设置 → 提醒」里调整或关闭）。", "You're also told once when a limit reaches 90% (change or turn off in Settings → Reminders)."),
             ])
             guideCard("3", L("额度怎么看", "Reading the usage"), [
@@ -1544,11 +1595,29 @@ struct ContentView: View {
                           Binding(get: { m.autoRestore }, set: { m.saveAutoRestore($0) }))
                 Divider()
                 switchRow(L("后台任务（自动备份 + 换号检测）", "Background job (backup + switch detection)"),
-                          L("每分钟备份一次对话列表和额度记录，并检测换号。关掉后不会自动恢复，也不会有提醒。",
-                            "Backs up chat lists and usage every minute and watches for switches. Off: no automatic restore and no reminders."),
+                          L("每分钟备份一次对话列表和额度记录，换号几秒内就会发现。关掉后不会自动恢复，也不会有提醒。",
+                            "Backs up chat lists and usage every minute and notices a switch within seconds. Off: no automatic restore and no reminders."),
                           Binding(get: { s?.autoBackup ?? false }, set: { on in
                               Task { await m.run([on ? "install-agent" : "uninstall-agent"]) }
                           }))
+                }
+            }
+            if let gone = m.usage?.removed, !gone.isEmpty {
+                Text(L("已移除的账号", "Removed accounts")).font(TypeScale.section).padding(.bottom, -Space.m)
+                Card(padding: 0) {
+                    VStack(spacing: 0) {
+                        ForEach(Array(gone.enumerated()), id: \.element.id) { i, r in
+                            if i > 0 { Divider().padding(.leading, 58) }
+                            HStack(spacing: Space.m) {
+                                Avatar(name: r.title, size: 30)
+                                Text(r.title).font(.callout).lineLimit(1).truncationMode(.tail).textSelection(.enabled)
+                                Spacer()
+                                Button(L("加回来", "Add back")) { Task { await m.unremoveAccount(r.org) } }
+                                    .buttonStyle(.secondary)
+                            }
+                            .padding(.horizontal, Space.l).padding(.vertical, Space.m)
+                        }
+                    }
                 }
             }
             Text(L("提醒", "Reminders")).font(TypeScale.section).padding(.bottom, -Space.m)

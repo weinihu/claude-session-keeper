@@ -24,7 +24,7 @@ APPDATA = Path(os.environ.get("APPDATA") or Path.home() / "AppData" / "Roaming")
 SETTINGS_DIR = APPDATA / "SessionKeeper"
 PATHS_FILE = SETTINGS_DIR / "paths.json"
 INSTALL_FILE = SETTINGS_DIR / "install.json"
-VERSION = "1.2.2"
+VERSION = "1.2.3"
 GITHUB_URL = "https://github.com/weinihu/claude-session-keeper"
 AD_URL = "https://tutu8.shop"
 
@@ -667,6 +667,9 @@ class App:
               else tr("暂无用量记录", "No usage yet"), 8, color=FAINT).pack(side="left")
         if not cur:
             button(foot, tr("⇄ 切换到这个号", "⇄ Switch to this"), lambda acc=a: self.switch_to(acc)).pack(side="right")
+            rm = tk.Label(foot, text=tr("移除", "Remove"), font=font(8), fg=MUTED, bg=CARD, cursor="hand2", padx=8)
+            rm.pack(side="right")
+            rm.bind("<Button-1>", lambda e, acc=a: self.remove_account(acc))
         return c
 
     def page_usage(self, p):
@@ -755,8 +758,8 @@ class App:
             (tr("换号：三步", "Switching accounts: three steps"), [
                 tr("在「额度」或「概览」里，对要换的号点「切换」，邮箱会自动复制。", "Click Switch on the account you want — its email is copied."),
                 tr("在 Claude 左下角点头像 → 退出登录，再用这个邮箱登录，打开一次 Code 标签页。", "In Claude: avatar → Log out, sign in with that email, open the Code tab once."),
-                tr("一分钟内会弹出系统通知，告诉你换到了哪个号、额度用了多少，然后倒数 10 秒自动恢复对话（Claude 会重启，可以取消）。有对话正在回复时会等它结束。",
-                   "Within a minute a notification tells you which account you're on and its usage, then chats are restored after a 10-second countdown (Claude restarts; cancelable). A running chat is never cut off."),
+                tr("几秒内会弹出系统通知，告诉你换到了哪个号、额度用了多少，然后倒数 10 秒自动恢复对话（Claude 会重启，可以取消）。有对话正在回复时会等它结束。",
+                   "Within seconds a notification tells you which account you're on and its usage, then chats are restored after a 10-second countdown (Claude restarts; cancelable). A running chat is never cut off."),
                 tr("额度用到 90% 时也会提醒一次，可以在「设置 → 提醒」里调整或关闭。", "You're also told once when a limit reaches 90% — change it in Settings → Reminders.")]),
             (tr("额度怎么看", "Reading the usage"), [
                 tr("百分比来自 Claude 自己的记录，「Claude 记录于」就是数据的时间；没登录的号显示上次登录时的情况。",
@@ -788,8 +791,8 @@ class App:
             self.root.clipboard_clear()
             self.root.clipboard_append(email)
         messagebox.showinfo(tr("切换到 ", "Switch to ") + (email or self.title_of(a)),
-                            tr("邮箱已复制到剪贴板。\n\n1. 在 Claude 左下角点头像 → 退出登录\n2. 用这个邮箱登录（粘贴即可）\n3. 打开一次 Code 标签页\n\n本工具会在一分钟内提醒你把对话恢复到这个号。\n\n为了你的账号安全，本工具不保存、不调换任何登录凭证。",
-                               "The email is on your clipboard.\n\n1. In Claude: avatar (bottom left) → Log out\n2. Sign in with this email (paste it)\n3. Open the Code tab once\n\nWithin a minute this app will offer to restore your chats.\n\nThis app never stores or swaps sign-in credentials."))
+                            tr("邮箱已复制到剪贴板。\n\n1. 在 Claude 左下角点头像 → 退出登录\n2. 用这个邮箱登录（粘贴即可）\n3. 打开一次 Code 标签页\n\n本工具会在几秒内提醒你把对话恢复到这个号。\n\n为了你的账号安全，本工具不保存、不调换任何登录凭证。",
+                               "The email is on your clipboard.\n\n1. In Claude: avatar (bottom left) → Log out\n2. Sign in with this email (paste it)\n3. Open the Code tab once\n\nWithin seconds this app will offer to restore your chats.\n\nThis app never stores or swaps sign-in credentials."))
 
     def page_settings(self, p):
         self.header(p, tr("设置", "Settings"), tr("后台任务、数据位置和关于", "Background job, data folders and about"))
@@ -800,8 +803,8 @@ class App:
         t = tk.Frame(r, bg=CARD)
         t.pack(side="left")
         label(t, tr("后台任务（自动备份 + 换号检测）", "Background job (backup + switch detection)"), 10, "bold").pack(anchor="w")
-        label(t, tr("每分钟备份一次对话列表和额度记录，并检测换号。关掉后不会自动恢复，也不会有提醒。",
-                    "Backs up chats and usage every minute and watches for switches. Off: no automatic restore, no reminders."), 9, color=MUTED).pack(anchor="w")
+        label(t, tr("每分钟备份一次对话列表和额度记录，换号几秒内就会发现。关掉后不会自动恢复，也不会有提醒。",
+                    "Backs up chats and usage every minute and notices a switch within seconds. Off: no automatic restore, no reminders."), 9, color=MUTED).pack(anchor="w")
         on = bool(self.status.get("autoBackup"))
         button(r, tr("关闭", "Turn off") if on else tr("开启", "Turn on"),
                lambda: self.run_action(["uninstall-agent" if on else "install-agent"]), primary=not on).pack(side="right")
@@ -824,6 +827,20 @@ class App:
             cfg_path.write_text(json.dumps(c, ensure_ascii=False, indent=2), encoding="utf-8")
             self.render()
         button(r2, tr("关闭", "Turn off") if ar else tr("开启", "Turn on"), toggle_ar, primary=not ar).pack(side="right")
+
+        gone = (self.usage or {}).get("removed") or []
+        if gone:
+            label(p, tr("已移除的账号", "Removed accounts"), 12, "bold", bg=BG).pack(anchor="w", pady=(SP_XL, SP_S))
+            g = card(p)
+            g.pack(fill="x")
+            for i, r in enumerate(gone):
+                if i:
+                    tk.Frame(g, bg=BORDER, height=1).pack(fill="x", padx=16)
+                row = tk.Frame(g, bg=CARD)
+                row.pack(fill="x", padx=16, pady=10)
+                label(row, r.get("email") or r.get("name") or r["org"][:8], 10).pack(side="left")
+                button(row, tr("加回来", "Add back"),
+                       lambda org=r["org"]: self.run_action(["usage", "--unremove", org])).pack(side="right")
 
         self.reminders_card(p, cfg_path)
 
@@ -1067,6 +1084,14 @@ class App:
                                       initialvalue=a.get("name") if a.get("named") else "", parent=self.root)
         if name is not None:
             self.run_action(["usage", "--rename", a["org"], name.strip()])
+
+    def remove_account(self, a):
+        who = a.get("email") or self.title_of(a)
+        if messagebox.askyesno(tr("移除 ", "Remove ") + who + "?",
+                               tr("它会从总览和额度页消失，也不会再收到它的额度提醒。\n\n对话不会删除，Claude 里的账号也不受影响。以后再登录这个号，或在「设置 → 已移除的账号」里点「加回来」，就会重新显示。",
+                                  "It disappears from Overview and Usage, and you won't get usage reminders for it.\n\nNo chats are deleted and nothing changes in Claude. Sign in with it again, or use Settings → Removed accounts → Add back, to show it again."),
+                               parent=self.root):
+            self.run_action(["usage", "--remove", a["org"]])
 
     def choose_data_folder(self):
         folder = filedialog.askdirectory(title=tr("选择 Claude 数据文件夹", "Choose Claude data folder"))
