@@ -114,6 +114,7 @@ class RestoreFlowTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0)
         self.assertEqual(self.notes(), [])             # one switch, one reminder
 
+    @unittest.skipIf(os.name == "nt", "Mac launchd job; Windows reads its scheduled task instead")
     def test_agent_upgrade_detects_old_job(self):
         sys.path.insert(0, str(ROOT))
         import importlib
