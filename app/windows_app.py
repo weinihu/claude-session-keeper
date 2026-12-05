@@ -24,7 +24,7 @@ APPDATA = Path(os.environ.get("APPDATA") or Path.home() / "AppData" / "Roaming")
 SETTINGS_DIR = APPDATA / "SessionKeeper"
 PATHS_FILE = SETTINGS_DIR / "paths.json"
 INSTALL_FILE = SETTINGS_DIR / "install.json"
-VERSION = "1.3.0"
+VERSION = "1.3.1"
 GITHUB_URL = "https://github.com/weinihu/claude-session-keeper"
 AD_URL = "https://tutu8.shop"
 
@@ -127,11 +127,11 @@ def command_for_core(args):
     return [sys.executable, str(CORE_EXE)] + list(args)
 
 
-def run_core(args, timeout=180):
+def run_core(args, timeout=180, input=None):
     """Run the core and return (returncode, output)."""
     env = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUTF8="1")
     try:
-        r = subprocess.run(command_for_core(args), capture_output=True, text=True, encoding="utf-8",
+        r = subprocess.run(command_for_core(args), input=input, capture_output=True, text=True, encoding="utf-8",
                            errors="replace", timeout=timeout, env=env,
                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     except (OSError, subprocess.SubprocessError) as exc:
@@ -452,7 +452,7 @@ class App:
             self.data_missing_banner(body)
         getattr(self, "page_" + self.page)(body)
 
-    def header(self, parent, title, subtitle, action=None):
+    def header(self, parent, title, subtitle, action=None, extra=None):
         h = tk.Frame(parent, bg=BG)
         h.pack(fill="x", pady=(0, SP_XXL))
         t = tk.Frame(h, bg=BG)
@@ -461,6 +461,8 @@ class App:
         label(t, subtitle, 10, color=MUTED, bg=BG).pack(anchor="w", pady=(4, 0))
         if action:
             button(h, action[0], action[1], bg=BG).pack(side="right")
+            if extra:
+                button(h, extra[0], extra[1], primary=True, bg=BG).pack(side="right", padx=(0, 8))
             if self.refreshed_at:
                 label(h, tr("已刷新 ", "Refreshed ") + self.refreshed_at, 9, color=MUTED, bg=BG).pack(side="right", padx=10)
 
@@ -653,8 +655,8 @@ class App:
             else:
                 label(b, idle, 8, color=MUTED, bg="#F8F6F4", wraplength=300).pack(anchor="w", padx=10, pady=(5, 8))
         mine = a.get("weeklyResetMine")
-        link = tk.Label(c, text=("📅 " + (tr("重置时间是你填的 · 修改", "You set this reset time · Edit") if mine else
-                                         tr("照 Claude「设置 → 用量」填重置时间", "Copy the reset time from Claude's Settings → Usage"))),
+        link = tk.Label(c, text=("📅 " + (tr("重置时间来自 Claude 用量页 · 修改", "Reset time from Claude's usage page · Edit") if mine else
+                                         tr("重置时间不准？手动设置", "Reset time wrong? Set it"))),
                         font=font(8), fg=BRAND, bg=CARD, cursor="hand2")
         link.pack(anchor="w", padx=14, pady=(0, 6))
         link.bind("<Button-1>", lambda e, acc=a: self.set_weekly(acc))
@@ -672,7 +674,11 @@ class App:
     def page_usage(self, p):
         self.header(p, tr("额度", "Usage"),
                     tr("每个账号本周用了多少、什么时候重置", "How much of each account's week is used, and when it resets"),
-                    (tr("⟳ 刷新", "⟳ Refresh"), self.refresh))
+                    (tr("⟳ 刷新", "⟳ Refresh"), self.refresh),
+                    (tr("📋 粘贴用量", "📋 Paste usage"), self.paste_usage))
+        label(p, tr("想要准确数字：在 Claude「设置 → 用量」全选复制（Ctrl+A、Ctrl+C），回来点「粘贴用量」。会记到当前登录的号上，每周重置时间以后自动顺延。",
+                    "For exact numbers: in Claude's Settings → Usage, copy the page (Ctrl+A, Ctrl+C), then click Paste usage. It's saved to the signed-in account; the weekly reset repeats on its own."),
+              9, color=MUTED, bg=BG, wraplength=680, justify="left").pack(anchor="w", pady=(0, SP_L))
         if not self.accounts():
             c = card(p)
             c.pack(fill="x")
@@ -1044,6 +1050,26 @@ class App:
                                       initialvalue=a.get("name") if a.get("named") else "", parent=self.root)
         if name is not None:
             self.run_action(["usage", "--rename", a["org"], name.strip()])
+
+    def paste_usage(self):
+        try:
+            text = self.root.clipboard_get()
+        except tk.TclError:
+            text = ""
+        if not text.strip():
+            messagebox.showinfo(tr("粘贴用量", "Paste usage"),
+                                tr("剪贴板里没有文字。\n\n在 Claude 里打开「设置 → 用量」，全选复制页面文字（Ctrl+A、Ctrl+C），再点一次「粘贴用量」。",
+                                   "No text on the clipboard.\n\nIn Claude, open Settings → Usage, copy the page text (Ctrl+A, Ctrl+C), then click Paste usage again."),
+                                parent=self.root)
+            return
+
+        def work():
+            code, out = run_core(["usage", "--paste"], timeout=60, input=text)
+            def done():
+                messagebox.showinfo(tr("粘贴用量", "Paste usage"), out or str(code), parent=self.root)
+                self.refresh()
+            self.later(done)
+        threading.Thread(target=work, daemon=True).start()
 
     def set_weekly(self, a):
         """Weekday + time copied from Claude's Settings → Usage; repeats every week."""

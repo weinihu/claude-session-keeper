@@ -5,6 +5,7 @@
 import SwiftUI
 import AppKit
 import WebKit
+import Vision
 
 let env = ProcessInfo.processInfo.environment
 let home = FileManager.default.homeDirectoryForCurrentUser.path
@@ -126,6 +127,7 @@ final class Model: ObservableObject {
     @Published var switchTarget: Usage.Account?
     @Published var removeTarget: Usage.Account?
     @Published var weeklyTarget: Usage.Account?
+    @Published var pasteMessage: String?
     @Published var weeklyDow = 0
     @Published var weeklyTime = Date()
     @Published var confirmRemove = false
@@ -172,7 +174,7 @@ final class Model: ObservableObject {
         }
     }
 
-    func python(_ args: [String]) async -> (Int32, String) {
+    func python(_ args: [String], input: String? = nil) async -> (Int32, String) {
         await Task.detached {
             let p = Process()
             p.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
@@ -183,8 +185,14 @@ final class Model: ObservableObject {
             let pipe = Pipe()
             p.standardOutput = pipe
             p.standardError = pipe
+            let inPipe = Pipe()
+            if input != nil { p.standardInput = inPipe }
             do { try p.run() } catch {
                 return (-1, L("无法运行 python3：", "Couldn't run python3: ") + error.localizedDescription)
+            }
+            if let input {
+                inPipe.fileHandleForWriting.write(Data(input.utf8))
+                try? inPipe.fileHandleForWriting.close()
             }
             let data = pipe.fileHandleForReading.readDataToEndOfFile()
             p.waitUntilExit()
@@ -261,6 +269,31 @@ final class Model: ObservableObject {
         let text = renameText.trimmingCharacters(in: .whitespacesAndNewlines)
         _ = await python(["usage", "--rename", org, text])     // empty = delete the note
         showRename = false
+        await loadUsage()
+    }
+
+    /// Read Claude's Settings → Usage page from the clipboard — copied text, or a screenshot
+    /// (read on this Mac with Apple's text recognition; nothing leaves the computer).
+    func pasteUsage() async {
+        let pb = NSPasteboard.general
+        var text = pb.string(forType: .string) ?? ""
+        let looksLikeUsage = text.range(of: "重置|reset|限额|limit", options: [.regularExpression, .caseInsensitive]) != nil
+        if !looksLikeUsage {
+            var image = NSImage(pasteboard: pb)
+            if image == nil, let url = (pb.readObjects(forClasses: [NSURL.self]) as? [URL])?.first {
+                image = NSImage(contentsOf: url)
+            }
+            if let img = image, let cg = img.cgImage(forProposedRect: nil, context: nil, hints: nil) {
+                text = await Task.detached { recognizeText(cg) }.value
+            }
+        }
+        if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            pasteMessage = L("剪贴板里没有用量信息。\n\n在 Claude 里打开「设置 → 用量」，全选复制页面文字（⌘A、⌘C），或者截图到剪贴板（⌃⇧⌘4），再点一次「粘贴用量」。",
+                             "Nothing usable on the clipboard.\n\nIn Claude, open Settings → Usage and copy the page text (⌘A, ⌘C), or take a screenshot to the clipboard (⌃⇧⌘4), then click Paste usage again.")
+            return
+        }
+        let (_, out) = await python(["usage", "--paste"], input: text)
+        pasteMessage = out.trimmingCharacters(in: .whitespacesAndNewlines)
         await loadUsage()
     }
 
@@ -618,6 +651,30 @@ func shortTime(_ ms: Double) -> String {
     return f.string(from: d)
 }
 
+/// Text in an image, read on this Mac (Chinese and English).
+func recognizeText(_ image: CGImage) -> String {
+    let req = VNRecognizeTextRequest()
+    req.recognitionLevel = .accurate
+    req.recognitionLanguages = ["zh-Hans", "en-US"]
+    req.usesLanguageCorrection = false
+    try? VNImageRequestHandler(cgImage: image).perform([req])
+    // Put words that sit on the same line of the screenshot back together, top to bottom
+    // (Vision returns columns separately: "每周 · 所有模型" and its "96%" would drift apart).
+    let items = (req.results ?? []).compactMap { o -> (CGRect, String)? in
+        guard let t = o.topCandidates(1).first?.string else { return nil }
+        return (o.boundingBox, t)
+    }.sorted { $0.0.midY > $1.0.midY }
+    var rows: [[(CGRect, String)]] = []
+    for it in items {
+        if let last = rows.last?.first, abs(last.0.midY - it.0.midY) < max(last.0.height, it.0.height) * 0.6 {
+            rows[rows.count - 1].append(it)
+        } else {
+            rows.append([it])
+        }
+    }
+    return rows.map { $0.sorted { $0.0.minX < $1.0.minX }.map(\.1).joined(separator: "  ") }.joined(separator: "\n")
+}
+
 /// Rounded card used everywhere.
 struct Card<Content: View>: View {
     var padding: CGFloat = Space.l
@@ -892,6 +949,9 @@ struct ContentView: View {
         }
         .sheet(isPresented: $m.showRename) { noteSheet }
         .sheet(item: $m.weeklyTarget) { a in weeklySheet(a) }
+        .alert(L("粘贴用量", "Paste usage"), isPresented: Binding(get: { m.pasteMessage != nil }, set: { if !$0 { m.pasteMessage = nil } })) {
+            Button(L("好的", "OK"), role: .cancel) {}
+        } message: { Text(m.pasteMessage ?? "") }
     }
 
     func weeklySheet(_ a: Usage.Account) -> some View {
@@ -1269,8 +1329,19 @@ struct ContentView: View {
         VStack(alignment: .leading, spacing: Space.xxl) {
             PageHeader(title: L("额度", "Usage"),
                        subtitle: L("每个账号本周用了多少、什么时候重置", "How much of each account's week is used, and when it resets")) {
-                refreshControl
+                HStack(spacing: Space.s) {
+                    Button { Task { await m.pasteUsage() } } label: {
+                        Label(L("粘贴用量", "Paste usage"), systemImage: "doc.on.clipboard")
+                    }
+                    .buttonStyle(.primary)
+                    .help(L("在 Claude「设置 → 用量」复制页面文字或截图，再点这里", "Copy the text or a screenshot of Claude's Settings → Usage, then click here"))
+                    refreshControl
+                }
             }
+            Label(L("想要准确数字：在 Claude「设置 → 用量」全选复制（⌘A ⌘C）或截图到剪贴板（⌃⇧⌘4），回来点「粘贴用量」。会记到当前登录的号上，每周重置时间以后自动顺延。",
+                    "For exact numbers: in Claude's Settings → Usage, copy the page (⌘A ⌘C) or screenshot it to the clipboard (⌃⇧⌘4), then click Paste usage. It's saved to the signed-in account; the weekly reset repeats on its own."),
+                  systemImage: "lightbulb")
+                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             if let u = m.usage, !u.accounts.isEmpty {
                 if let ex = u.exact, ex.enabled { exactBanner(ex, u) }
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 280), spacing: Space.l, alignment: .top)],
@@ -1338,8 +1409,8 @@ struct ContentView: View {
                     HStack(spacing: Space.xs) {
                         Image(systemName: a.weeklyResetMine == nil ? "calendar.badge.plus" : "calendar")
                         Text(a.weeklyResetMine == nil
-                             ? L("照 Claude「设置 → 用量」填重置时间", "Copy the reset time from Claude's Settings → Usage")
-                             : L("重置时间是你填的 · 修改", "You set this reset time · Edit"))
+                             ? L("重置时间不准？手动设置", "Reset time wrong? Set it")
+                             : L("重置时间来自 Claude 用量页 · 修改", "Reset time from Claude's usage page · Edit"))
                     }
                     .font(.caption)
                 }

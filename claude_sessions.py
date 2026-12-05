@@ -1643,6 +1643,10 @@ def usage_data(now_ms=None):
                     sd_reset += WEEK
                     sd_now, sd_est = 0, True
 
+        # ---- numbers pasted from Claude's usage page are official: newer ones win
+        pasted = (names.get(org) or {}).get("pasted") or {}
+        if pasted.get("t", 0) >= t and pasted.get("weekly") is not None:
+            sd_now, sd_est, t = pasted["weekly"], False, pasted["t"]
         # ---- the weekly reset you copied from Claude's usage page wins over any estimate
         mine = (names.get(org) or {}).get("weeklyReset")
         if isinstance(mine, dict) and "dow" in mine and "hm" in mine:
@@ -1701,6 +1705,83 @@ def usage_data(now_ms=None):
             "sourceFound": os.path.exists(USAGE_SRC)}
 
 
+_DOW = {"一": 0, "二": 1, "三": 2, "四": 3, "五": 4, "六": 5, "日": 6, "天": 6,
+        "mon": 0, "tue": 1, "wed": 2, "thu": 3, "fri": 4, "sat": 5, "sun": 6}
+_TIME_RX = re.compile(r"(上午|下午|晚上|中午|凌晨)?\s*(\d{1,2})[:：](\d{2})\s*(am|pm|a\.m\.|p\.m\.)?", re.I)
+_DAY_RX = re.compile(r"(?:周|星期|礼拜)([一二三四五六日天])|\b(mon|tue|wed|thu|fri|sat|sun)[a-z]*\.?", re.I)
+
+
+def _clock(m):
+    h, mi = int(m.group(2)), int(m.group(3))
+    pre, suf = (m.group(1) or ""), (m.group(4) or "").lower().replace(".", "")
+    if (suf == "pm" or pre in ("下午", "晚上")) and h < 12:
+        h += 12
+    if (suf == "am" or pre == "凌晨") and h == 12:
+        h = 0
+    return f"{h:02d}:{mi:02d}" if 0 <= h <= 23 and 0 <= mi <= 59 else None
+
+
+def parse_usage_text(text):
+    """Read the text of Claude's Settings -> Usage page (copied, or read from a screenshot).
+    Returns {"weekly": %, "weeklyReset": {"dow", "hm"}, "fiveHour": %, "fiveHourReset": "HH:MM"};
+    keys it could not find are left out."""
+    lines = [l.strip() for l in str(text).replace("\r", "\n").split("\n") if l.strip()]
+    out = {}
+
+    def block(start):
+        """Reset line and percent that follow a heading line."""
+        reset = pct = None
+        for k, l in enumerate(lines[start:start + 6]):   # the percent may sit on the heading's own row
+            if k and re.search(r"每周|weekly|5\s*小时|5[- ]?hour", l, re.I):
+                break                                      # the next section starts
+            if pct is None:
+                p = re.search(r"(\d{1,3})\s*%", l)
+                if p:
+                    pct = min(100, int(p.group(1)))
+            if reset is None and re.search(r"重置|reset", l, re.I):
+                reset = l
+            if pct is not None and reset is not None:
+                break
+        return reset, pct
+
+    weekly_at = [i for i, l in enumerate(lines) if re.search(r"每周|weekly", l, re.I)]
+    weekly_at.sort(key=lambda i: not re.search(r"所有模型|all models", lines[i], re.I))   # "all models" first
+    for i in weekly_at[:1]:
+        reset, pct = block(i)
+        if pct is not None:
+            out["weekly"] = pct
+        if reset:
+            d, t = _DAY_RX.search(reset), _TIME_RX.search(reset)
+            hm = _clock(t) if t else None
+            if d and hm:
+                out["weeklyReset"] = {"dow": _DOW[(d.group(1) or d.group(2)).lower()[:3]], "hm": hm}
+    for i, l in enumerate(lines):
+        if re.search(r"5\s*小时|5[- ]?hour", l, re.I):
+            reset, pct = block(i)
+            if pct is not None:
+                out["fiveHour"] = pct
+            t = _TIME_RX.search(reset or "")
+            if t and _clock(t):
+                out["fiveHourReset"] = _clock(t)
+            break
+    return out
+
+
+def apply_pasted_usage(text, org=None):
+    """Save what Claude's usage page says for the signed-in account (or `org`)."""
+    got = parse_usage_text(text)
+    org = org or current_org()
+    if not org or not got:
+        return org, got
+    names = account_names()
+    rec = names.setdefault(org, {})
+    if "weeklyReset" in got:
+        rec["weeklyReset"] = got["weeklyReset"]
+    rec["pasted"] = dict({k: v for k, v in got.items() if k != "weeklyReset"}, t=int(time.time() * 1000))
+    write_json(ACCOUNTS_FILE, names)
+    return org, got
+
+
 def next_weekly(dow, hm, now_ms):
     """Next time it is weekday `dow` (0 = Monday) at local `hm` ("15:00") after now."""
     h, m = (int(x) for x in str(hm).split(":")[:2])
@@ -1756,6 +1837,21 @@ def cmd_usage(args):
         if not name.strip():
             names[org].pop("name", None)
         write_json(ACCOUNTS_FILE, names)
+    if args.paste:
+        text = sys.stdin.read()
+        org, got = apply_pasted_usage(text)
+        if args.json:
+            print(json.dumps({"org": org, "got": got}, ensure_ascii=False))
+        elif not got:
+            print(T("没认出来：请复制 Claude「设置 → 用量」页面的文字（或截图）再试。",
+                    "Couldn't read it: copy the text (or a screenshot) of Claude's Settings → Usage page and try again."))
+        else:
+            days = T("一二三四五六日", "MTWTFSS")
+            wr = got.get("weeklyReset")
+            print(T("已更新当前账号：", "Updated the signed-in account: ")
+                  + (T(f"本周已用 {got['weekly']}%", f"{got['weekly']}% of the week used") if "weekly" in got else "")
+                  + (T(f"，每周 周{days[wr['dow']]} {wr['hm']} 重置", f", weekly reset day {wr['dow']} {wr['hm']}") if wr else ""))
+        return
     if args.set_weekly or args.clear_weekly:
         org = args.clear_weekly or args.set_weekly[0]
         names = account_names()
@@ -1819,7 +1915,7 @@ LIVE_STATUS = os.path.join(VAULT, "live-status.json")
 USAGE_URL = os.environ.get("CSV_USAGE_URL") or "https://api.anthropic.com/api/oauth/usage"
 LIVE_INTERVAL = 10 * 60 * 1000
 LIVE_DAILY_CAP = 60
-TOOL_VERSION = "1.3.0"
+TOOL_VERSION = "1.3.1"
 
 
 def _cli_credentials():
@@ -2234,6 +2330,8 @@ def main():
     sp.add_argument("--set-weekly", nargs=3, metavar=("ORG", "WEEKDAY", "HH:MM"),
                     help="the weekly reset shown on Claude's usage page (weekday 0 = Monday); repeats every week")
     sp.add_argument("--clear-weekly", metavar="ORG", help="forget the weekly reset you entered")
+    sp.add_argument("--paste", action="store_true",
+                    help="read the text of Claude's Settings -> Usage page from stdin and save it for the signed-in account")
     sp.add_argument("--unremove", metavar="ORG", help="bring a removed account back")
     sp = sub.add_parser("live", help="精确模式：读取官方额度（需开启）")
     sp.add_argument("--json", action="store_true")
