@@ -112,6 +112,14 @@ class UsageCoreTests(unittest.TestCase):
                            input="hello", capture_output=True, text=True, encoding="utf-8", timeout=60)
         self.assertEqual(json.loads(r.stdout)["got"], {})
 
+    def test_paste_goes_to_the_account_shown_as_signed_in(self):
+        # Claude's config doesn't name the org: the paste must still land on the account the app shows
+        page = "Weekly · All models\nResets Mon 3:00 PM\n96% used\n"
+        r = subprocess.run([sys.executable, str(CORE), "usage", "--paste", "--json"], env=self.env, input=page,
+                           capture_output=True, text=True, encoding="utf-8", timeout=60)
+        self.assertEqual(json.loads(r.stdout)["org"], "org-b")
+        self.assertEqual(self.usage()["org-b"]["weekly"], 96)
+
     def test_remove_and_add_back_an_account(self):
         self.usage()                                        # learns the emails
         self.core("usage", "--remove", "org-a")

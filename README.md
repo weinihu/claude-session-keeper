@@ -105,7 +105,7 @@ Settings live in `~/.claude/session-vault/config.json`:
 Usage is kept deliberately simple:
 
 - **Which account is signed in.** Read straight from Claude's own records (account, organization and email in `config.json` and `~/.claude.json`), updated within seconds of a switch — no guessing.
-- **How much of the week is used, and when it resets.** The percentage is what the Claude app records in `plan-usage-history.json`; only the signed-in account updates, others show their last value and drop to 0 after their reset. The reset time is Claude's own when it reported one, otherwise an estimate. **Most accurate:** signed in with that account, open Claude's Settings → Usage, copy the page text or take a screenshot to the clipboard, and click **Paste usage** in Session Keeper. The percentage and weekly reset are then Claude's own; the reset repeats every week. Screenshots are read on your Mac, never uploaded.
+- **How much of the week is used, and when it resets.** The percentage is what the Claude app records in `plan-usage-history.json`; only the signed-in account updates, others show their last value and drop to 0 after their reset. The reset time is Claude's own when it reported one, otherwise an estimate. **Most accurate:** signed in with that account, open Claude's Settings → Usage, take a screenshot (⌃⇧⌘4) or copy the page, then press ⌘V in Session Keeper (or drop the screenshot on the **Paste Claude's usage** panel). The percentage and weekly reset are then Claude's own; the reset repeats every week. Screenshots are read on your Mac, never uploaded.
 
 Session Keeper never goes online, never reads tokens and never sends anything to Anthropic.
 

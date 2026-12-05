@@ -1638,6 +1638,8 @@ def usage_data(now_ms=None):
                     start = y["t"]
                 prev = v
             if start is not None:
+                # the week began before the first use Claude recorded, on the hour
+                start = int(dt.datetime.fromtimestamp(start / 1000).replace(minute=0, second=0, microsecond=0).timestamp() * 1000)
                 sd_reset = start + WEEK
                 while sd_reset <= now:
                     sd_reset += WEEK
@@ -1770,8 +1772,10 @@ def parse_usage_text(text):
 def apply_pasted_usage(text, org=None):
     """Save what Claude's usage page says for the signed-in account (or `org`)."""
     got = parse_usage_text(text)
-    org = org or current_org()
-    if not org or not got:
+    if not got:
+        return org, got
+    org = org or current_org() or usage_data().get("current")   # the same account the app shows as signed in
+    if not org:
         return org, got
     names = account_names()
     rec = names.setdefault(org, {})
@@ -1843,18 +1847,35 @@ def cmd_usage(args):
             text = raw.decode("utf-8")
         except UnicodeDecodeError:
             text = raw.decode(locale.getpreferredencoding(False) or "utf-8", errors="replace")
+        try:
+            with open(os.path.join(VAULT, "last-paste.txt"), "w", encoding="utf-8") as f:
+                f.write(text)                          # kept on this computer, for troubleshooting a misread
+        except OSError:
+            pass
         org, got = apply_pasted_usage(text)
+        who = (account_names().get(org) or {}).get("email") or (org or "?")[:8]
         if args.json:
-            print(json.dumps({"org": org, "got": got}, ensure_ascii=False))
+            print(json.dumps({"org": org, "email": who, "got": got}, ensure_ascii=False))
+        elif got and not org:
+            print(T("读到了用量，但不知道现在登录的是哪个号：先在 Claude 里打开一次 Code 标签页，再粘贴一次。",
+                    "Usage read, but the signed-in account is unknown: open the Code tab in Claude once, then paste again."))
         elif not got:
-            print(T("没认出来：请复制 Claude「设置 → 用量」页面的文字（或截图）再试。",
-                    "Couldn't read it: copy the text (or a screenshot) of Claude's Settings → Usage page and try again."))
+            seen = "\n".join(l for l in text.splitlines() if l.strip())[:300]
+            print(T("没认出用量信息。请截取或复制 Claude「设置 → 用量」页面（要包含「每周」那一块）再试。",
+                    "No usage found. Screenshot or copy Claude's Settings → Usage page (including the Weekly part) and try again.")
+                  + (T("\n\n读到的文字：\n", "\n\nText found:\n") + seen if seen else ""))
         else:
-            days = T("一二三四五六日", "MTWTFSS")
+            days = T("一二三四五六日", "日一二三四五六")
             wr = got.get("weeklyReset")
-            print(T("已更新当前账号：", "Updated the signed-in account: ")
-                  + (T(f"本周已用 {got['weekly']}%", f"{got['weekly']}% of the week used") if "weekly" in got else "")
-                  + (T(f"，每周 周{days[wr['dow']]} {wr['hm']} 重置", f", weekly reset day {wr['dow']} {wr['hm']}") if wr else ""))
+            parts = []
+            if "weekly" in got:
+                parts.append(T(f"本周已用 {got['weekly']}%", f"{got['weekly']}% of the week used"))
+            if wr:
+                d = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"][wr["dow"]]
+                parts.append(T(f"每周 周{days[wr['dow']]} {wr['hm']} 重置", f"weekly reset {d} {wr['hm']}"))
+            else:
+                parts.append(T("没读到重置时间（保留原来的）", "no reset time found (kept the old one)"))
+            print(T(f"已记到 {who}：", f"Saved to {who}: ") + T("，", ", ").join(parts))
         return
     if args.set_weekly or args.clear_weekly:
         org = args.clear_weekly or args.set_weekly[0]
@@ -1901,9 +1922,6 @@ def cmd_usage(args):
     for a in data["accounts"]:
         mark = T("  <- 当前", "  <- current") if a["current"] else ""
         print(f"{a.get('email') or a['name']} [{a['org'][:8]}]{mark}")
-        print(T("  5 小时：", "  5-hour: ") + pct(a["fiveHour"], a["fiveHourEstimated"])
-              + (T("，下次恢复：", ", next reset: ") + describe_reset(a["fiveHourResetAt"], a["fiveHourResetExact"])
-                 if a["fiveHourResetAt"] else ""))
         print(T("  每周：  ", "  Weekly: ") + pct(a["weekly"], a["weeklyEstimated"])
               + (T("，下次重置：", ", next reset: ") + describe_reset(a["weeklyResetAt"], a["weeklyResetExact"])
                  if a["weeklyResetAt"] else ""))
@@ -1919,7 +1937,7 @@ LIVE_STATUS = os.path.join(VAULT, "live-status.json")
 USAGE_URL = os.environ.get("CSV_USAGE_URL") or "https://api.anthropic.com/api/oauth/usage"
 LIVE_INTERVAL = 10 * 60 * 1000
 LIVE_DAILY_CAP = 60
-TOOL_VERSION = "1.3.1"
+TOOL_VERSION = "1.3.2"
 
 
 def _cli_credentials():

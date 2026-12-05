@@ -24,7 +24,7 @@ APPDATA = Path(os.environ.get("APPDATA") or Path.home() / "AppData" / "Roaming")
 SETTINGS_DIR = APPDATA / "SessionKeeper"
 PATHS_FILE = SETTINGS_DIR / "paths.json"
 INSTALL_FILE = SETTINGS_DIR / "install.json"
-VERSION = "1.3.1"
+VERSION = "1.3.2"
 GITHUB_URL = "https://github.com/weinihu/claude-session-keeper"
 AD_URL = "https://tutu8.shop"
 
@@ -324,6 +324,8 @@ class App:
         self.root.after(50, self.pump)
         self.refresh()
         self.root.after(4000, self.poll)
+        root.bind_all("<Control-v>", lambda e: self.paste_usage() if self.page in ("overview", "usage") else None)
+        root.bind_all("<Control-V>", lambda e: self.paste_usage() if self.page in ("overview", "usage") else None)
         if os.name == "nt" and not os.environ.get("CSV_VAULT"):
             # an older background task only looked once a minute; swap in the one that watches every few seconds
             threading.Thread(target=lambda: run_core(["upgrade-agent"], timeout=60), daemon=True).start()
@@ -542,9 +544,12 @@ class App:
             label(fr, " " + lab, 9, color=MUTED, bg="#FAF8F6").pack(side="left", padx=(0, 18))
         button(fr, tr("⬇ 恢复所有对话", "⬇ Restore all chats"), self.restore, primary=True, bg="#FAF8F6").pack(side="right")
 
+        tk.Frame(p, bg=BG, height=SP_L).pack(fill="x")
+        self.paste_card(p)
+
         # every account
         h = tk.Frame(p, bg=BG)
-        h.pack(fill="x", pady=(SP_XXL, SP_M))
+        h.pack(fill="x", pady=(SP_L, SP_M))
         label(h, tr("所有账号", "All accounts"), 12, "bold", bg=BG).pack(side="left")
         lk = label(h, tr("额度详情 →", "Usage details →"), 10, color=BRAND, bg=BG, cursor="hand2")
         lk.pack(side="right")
@@ -674,11 +679,8 @@ class App:
     def page_usage(self, p):
         self.header(p, tr("额度", "Usage"),
                     tr("每个账号本周用了多少、什么时候重置", "How much of each account's week is used, and when it resets"),
-                    (tr("⟳ 刷新", "⟳ Refresh"), self.refresh),
-                    (tr("📋 粘贴用量", "📋 Paste usage"), self.paste_usage))
-        label(p, tr("想要准确数字：在 Claude「设置 → 用量」全选复制（Ctrl+A、Ctrl+C），回来点「粘贴用量」。会记到当前登录的号上，每周重置时间以后自动顺延。",
-                    "For exact numbers: in Claude's Settings → Usage, copy the page (Ctrl+A, Ctrl+C), then click Paste usage. It's saved to the signed-in account; the weekly reset repeats on its own."),
-              9, color=MUTED, bg=BG, wraplength=680).pack(anchor="w", pady=(0, SP_L))
+                    (tr("⟳ 刷新", "⟳ Refresh"), self.refresh))
+        self.paste_card(p)
         if not self.accounts():
             c = card(p)
             c.pack(fill="x")
@@ -1050,6 +1052,26 @@ class App:
                                       initialvalue=a.get("name") if a.get("named") else "", parent=self.root)
         if name is not None:
             self.run_action(["usage", "--rename", a["org"], name.strip()])
+
+    def paste_card(self, p):
+        """Big, obvious place to paste Claude's usage page."""
+        z = tk.Frame(p, bg=BRAND_SOFT, highlightbackground=BRAND, highlightthickness=1)
+        z.pack(fill="x", pady=(0, SP_L))
+        label(z, "📋", 26, bg=BRAND_SOFT).pack(side="left", padx=(SP_L, SP_M), pady=SP_L)
+        t = tk.Frame(z, bg=BRAND_SOFT)
+        t.pack(side="left", fill="x", expand=True, pady=SP_M)
+        label(t, tr("粘贴 Claude 用量", "Paste Claude's usage"), 13, "bold", bg=BRAND_SOFT).pack(anchor="w")
+        label(t, tr("在 Claude「设置 → 用量」全选复制（Ctrl+A、Ctrl+C），回到这里按 Ctrl+V 或点右边的按钮。",
+                    "In Claude's Settings → Usage, copy the page (Ctrl+A, Ctrl+C), then press Ctrl+V here or click the button."),
+              9, color=MUTED, bg=BRAND_SOFT, wraplength=440).pack(anchor="w", pady=(2, 0))
+        cur = next((a for a in self.accounts() if a.get("current")), None)
+        label(t, tr("记到：", "Saved to: ") + (self.title_of(cur) if cur else tr("当前登录的号", "the signed-in account"))
+              + tr(" · 每周重置时间以后自动顺延", " · the weekly reset repeats on its own"),
+              8, color=FAINT, bg=BRAND_SOFT).pack(anchor="w", pady=(2, 0))
+        b = tk.Button(z, text=tr("  粘贴  Ctrl+V  ", "  Paste  Ctrl+V  "), command=self.paste_usage, font=font(12, "bold"),
+                      fg="white", bg=BRAND, activebackground=BRAND, activeforeground="white", relief="flat",
+                      cursor="hand2", padx=14, pady=8, bd=0)
+        b.pack(side="right", padx=SP_L)
 
     def paste_usage(self):
         try:

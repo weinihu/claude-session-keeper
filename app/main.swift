@@ -128,6 +128,8 @@ final class Model: ObservableObject {
     @Published var removeTarget: Usage.Account?
     @Published var weeklyTarget: Usage.Account?
     @Published var pasteMessage: String?
+    @Published var pasting = false
+    @Published var dropTargeted = false
     @Published var weeklyDow = 0
     @Published var weeklyTime = Date()
     @Published var confirmRemove = false
@@ -232,11 +234,14 @@ final class Model: ObservableObject {
         refreshing = false
     }
 
-    /// Re-read Claude's records every 30 s while the app is open.
+    /// Re-read Claude's records every 30 s while the app is open; look for a switch every 2 s.
     func autoRefreshLoop() async {
+        var ticks = 0
         while !Task.isCancelled {
-            try? await Task.sleep(nanoseconds: 30_000_000_000)
-            if !busy && !refreshing { await refresh() }
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            ticks += 1
+            let pending = FileManager.default.fileExists(atPath: vaultDir + "/pending-switch.json")
+            if !busy && !refreshing && (pending || ticks % 15 == 0) { await refresh() }
         }
     }
 
@@ -275,7 +280,11 @@ final class Model: ObservableObject {
     /// Read Claude's Settings → Usage page from the clipboard — copied text, or a screenshot
     /// (read on this Mac with Apple's text recognition; nothing leaves the computer).
     func pasteUsage() async {
-        let pb = NSPasteboard.general
+        await pasteUsage(from: NSPasteboard.general)
+    }
+
+    /// Clipboard or drag-and-drop: a screenshot (image or image file) or copied text.
+    func pasteUsage(from pb: NSPasteboard) async {
         var text = pb.string(forType: .string) ?? ""
         let looksLikeUsage = text.range(of: "重置|reset|限额|limit", options: [.regularExpression, .caseInsensitive]) != nil
         if !looksLikeUsage {
@@ -283,10 +292,17 @@ final class Model: ObservableObject {
             if image == nil, let url = (pb.readObjects(forClasses: [NSURL.self]) as? [URL])?.first {
                 image = NSImage(contentsOf: url)
             }
-            if let img = image, let cg = img.cgImage(forProposedRect: nil, context: nil, hints: nil) {
-                text = await Task.detached { recognizeText(cg) }.value
+            if let img = image {
+                pasteMessage = nil
+                pasting = true
+                text = await Task.detached { recognizeText(img) }.value
+                pasting = false
             }
         }
+        await applyUsageText(text)
+    }
+
+    func applyUsageText(_ text: String) async {
         if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             pasteMessage = L("剪贴板里没有用量信息。\n\n在 Claude 里打开「设置 → 用量」，全选复制页面文字（⌘A、⌘C），或者截图到剪贴板（⌃⇧⌘4），再点一次「粘贴用量」。",
                              "Nothing usable on the clipboard.\n\nIn Claude, open Settings → Usage and copy the page text (⌘A, ⌘C), or take a screenshot to the clipboard (⌃⇧⌘4), then click Paste usage again.")
@@ -295,6 +311,30 @@ final class Model: ObservableObject {
         let (_, out) = await python(["usage", "--paste"], input: text)
         pasteMessage = out.trimmingCharacters(in: .whitespacesAndNewlines)
         await loadUsage()
+    }
+
+    /// A dropped screenshot file, image or text.
+    func dropUsage(_ providers: [NSItemProvider]) -> Bool {
+        guard let p = providers.first else { return false }
+        if p.canLoadObject(ofClass: NSImage.self) {
+            _ = p.loadObject(ofClass: NSImage.self) { obj, _ in
+                guard let img = obj as? NSImage else { return }
+                Task { @MainActor in
+                    let pb = NSPasteboard(name: .init("usage-drop"))
+                    pb.clearContents(); pb.writeObjects([img])
+                    await self.pasteUsage(from: pb)
+                }
+            }
+            return true
+        }
+        if p.canLoadObject(ofClass: String.self) {
+            _ = p.loadObject(ofClass: String.self) { obj, _ in
+                guard let t = obj else { return }
+                Task { @MainActor in await self.applyUsageText(t) }
+            }
+            return true
+        }
+        return false
     }
 
     func startWeekly(_ a: Usage.Account) {
@@ -652,7 +692,11 @@ func shortTime(_ ms: Double) -> String {
 }
 
 /// Text in an image, read on this Mac (Chinese and English).
-func recognizeText(_ image: CGImage) -> String {
+func recognizeText(_ img: NSImage) -> String {
+    var rect = CGRect(origin: .zero, size: img.size)
+    let rep = img.representations.max { $0.pixelsWide < $1.pixelsWide }
+    if let r = rep, r.pixelsWide > 0 { rect.size = CGSize(width: r.pixelsWide, height: r.pixelsHigh) }
+    guard let image = img.cgImage(forProposedRect: &rect, context: nil, hints: nil) else { return "" }
     let req = VNRecognizeTextRequest()
     req.recognitionLevel = .accurate
     req.recognitionLanguages = ["zh-Hans", "en-US"]
@@ -954,6 +998,41 @@ struct ContentView: View {
         } message: { Text(m.pasteMessage ?? "") }
     }
 
+    /// Big, obvious place to paste or drop Claude's usage page (screenshot or text).
+    var pasteZone: some View {
+        let who = currentUsage?.title ?? L("当前登录的号", "the signed-in account")
+        return HStack(spacing: Space.xl) {
+            ZStack {
+                RoundedRectangle(cornerRadius: Radius.small, style: .continuous).fill(brand.opacity(0.12))
+                Image(systemName: m.pasting ? "text.viewfinder" : "doc.on.clipboard.fill")
+                    .font(.system(size: 26, weight: .semibold)).foregroundStyle(brand)
+            }
+            .frame(width: 60, height: 60)
+            VStack(alignment: .leading, spacing: Space.xs) {
+                Text(m.pasting ? L("正在识别截图…", "Reading the screenshot…") : L("粘贴 Claude 用量", "Paste Claude's usage"))
+                    .font(.system(size: 17, weight: .bold))
+                Text(L("在 Claude「设置 → 用量」截图（⌃⇧⌘4）或全选复制，然后在这里按 ⌘V，或把截图拖进来。",
+                       "In Claude's Settings → Usage, take a screenshot (⌃⇧⌘4) or copy the page, then press ⌘V here or drop the screenshot in."))
+                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                Text(L("记到：\(who) · 每周重置时间以后自动顺延", "Saved to: \(who) · the weekly reset repeats on its own"))
+                    .font(.caption).foregroundStyle(.tertiary).lineLimit(1).truncationMode(.middle)
+            }
+            Spacer(minLength: Space.m)
+            Button { Task { await m.pasteUsage() } } label: {
+                Label(L("粘贴  ⌘V", "Paste  ⌘V"), systemImage: "doc.on.clipboard")
+            }
+            .buttonStyle(.primaryLarge)
+            .keyboardShortcut("v", modifiers: .command)
+            .disabled(m.pasting)
+        }
+        .padding(Space.xl)
+        .background(RoundedRectangle(cornerRadius: Radius.card, style: .continuous)
+            .fill(brand.opacity(m.dropTargeted ? 0.14 : 0.06)))
+        .overlay(RoundedRectangle(cornerRadius: Radius.card, style: .continuous)
+            .strokeBorder(brand.opacity(m.dropTargeted ? 0.8 : 0.35), style: StrokeStyle(lineWidth: 1.5, dash: [6, 4])))
+        .onDrop(of: [.image, .fileURL, .plainText], isTargeted: $m.dropTargeted) { m.dropUsage($0) }
+    }
+
     func weeklySheet(_ a: Usage.Account) -> some View {
         let days = isZH ? ["周一", "周二", "周三", "周四", "周五", "周六", "周日"]
                         : ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
@@ -1145,6 +1224,7 @@ struct ContentView: View {
                 refreshControl
             }
             heroCard
+            pasteZone
             accountsList
             AdCard(m: m)
             if !m.log.isEmpty { activityCard }
@@ -1329,19 +1409,9 @@ struct ContentView: View {
         VStack(alignment: .leading, spacing: Space.xxl) {
             PageHeader(title: L("额度", "Usage"),
                        subtitle: L("每个账号本周用了多少、什么时候重置", "How much of each account's week is used, and when it resets")) {
-                HStack(spacing: Space.s) {
-                    Button { Task { await m.pasteUsage() } } label: {
-                        Label(L("粘贴用量", "Paste usage"), systemImage: "doc.on.clipboard")
-                    }
-                    .buttonStyle(.primary)
-                    .help(L("在 Claude「设置 → 用量」复制页面文字或截图，再点这里", "Copy the text or a screenshot of Claude's Settings → Usage, then click here"))
-                    refreshControl
-                }
+                refreshControl
             }
-            Label(L("想要准确数字：在 Claude「设置 → 用量」全选复制（⌘A ⌘C）或截图到剪贴板（⌃⇧⌘4），回来点「粘贴用量」。会记到当前登录的号上，每周重置时间以后自动顺延。",
-                    "For exact numbers: in Claude's Settings → Usage, copy the page (⌘A ⌘C) or screenshot it to the clipboard (⌃⇧⌘4), then click Paste usage. It's saved to the signed-in account; the weekly reset repeats on its own."),
-                  systemImage: "lightbulb")
-                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            pasteZone
             if let u = m.usage, !u.accounts.isEmpty {
                 if let ex = u.exact, ex.enabled { exactBanner(ex, u) }
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 280), spacing: Space.l, alignment: .top)],
