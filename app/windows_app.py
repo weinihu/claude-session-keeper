@@ -678,7 +678,7 @@ class App:
                     (tr("📋 粘贴用量", "📋 Paste usage"), self.paste_usage))
         label(p, tr("想要准确数字：在 Claude「设置 → 用量」全选复制（Ctrl+A、Ctrl+C），回来点「粘贴用量」。会记到当前登录的号上，每周重置时间以后自动顺延。",
                     "For exact numbers: in Claude's Settings → Usage, copy the page (Ctrl+A, Ctrl+C), then click Paste usage. It's saved to the signed-in account; the weekly reset repeats on its own."),
-              9, color=MUTED, bg=BG, wraplength=680, justify="left").pack(anchor="w", pady=(0, SP_L))
+              9, color=MUTED, bg=BG, wraplength=680).pack(anchor="w", pady=(0, SP_L))
         if not self.accounts():
             c = card(p)
             c.pack(fill="x")
