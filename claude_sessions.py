@@ -1838,7 +1838,11 @@ def cmd_usage(args):
             names[org].pop("name", None)
         write_json(ACCOUNTS_FILE, names)
     if args.paste:
-        text = sys.stdin.read()
+        raw = sys.stdin.buffer.read()            # always UTF-8, whatever the console's code page
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            text = raw.decode(locale.getpreferredencoding(False) or "utf-8", errors="replace")
         org, got = apply_pasted_usage(text)
         if args.json:
             print(json.dumps({"org": org, "got": got}, ensure_ascii=False))

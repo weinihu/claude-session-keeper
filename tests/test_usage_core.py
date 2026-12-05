@@ -99,7 +99,7 @@ class UsageCoreTests(unittest.TestCase):
                                    "sshTransportFlagLastAnswer": {"accountUuid": "acc", "orgUuid": "org-b"}}))
         page = "套餐使用限额 · Pro\n5 小时限额\n23:30 重置\n77%\n每周 · 所有模型\n周一15:00 重置\n96%\n"
         r = subprocess.run([sys.executable, str(CORE), "usage", "--paste", "--json"], env=self.env, input=page,
-                           capture_output=True, text=True, timeout=60)
+                           capture_output=True, text=True, encoding="utf-8", timeout=60)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(json.loads(r.stdout)["org"], "org-b")
         b = self.usage()["org-b"]
@@ -109,7 +109,7 @@ class UsageCoreTests(unittest.TestCase):
         self.assertEqual(self.usage()["org-a"]["weekly"], 100)    # other accounts untouched
         # English page and junk
         r = subprocess.run([sys.executable, str(CORE), "usage", "--paste", "--json"], env=self.env,
-                           input="hello", capture_output=True, text=True, timeout=60)
+                           input="hello", capture_output=True, text=True, encoding="utf-8", timeout=60)
         self.assertEqual(json.loads(r.stdout)["got"], {})
 
     def test_remove_and_add_back_an_account(self):
