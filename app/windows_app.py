@@ -24,7 +24,7 @@ APPDATA = Path(os.environ.get("APPDATA") or Path.home() / "AppData" / "Roaming")
 SETTINGS_DIR = APPDATA / "SessionKeeper"
 PATHS_FILE = SETTINGS_DIR / "paths.json"
 INSTALL_FILE = SETTINGS_DIR / "install.json"
-VERSION = "1.2.3"
+VERSION = "1.3.0"
 GITHUB_URL = "https://github.com/weinihu/claude-session-keeper"
 AD_URL = "https://tutu8.shop"
 
@@ -421,10 +421,8 @@ class App:
             label(box, name if len(name) <= 26 else name[:12] + "…" + name[-12:], 9, bg=foot["bg"]).pack(anchor="w")
             bars = tk.Frame(box, bg=foot["bg"])
             bars.pack(anchor="w", pady=(3, 0))
-            for lab, v, est in (("5h", cur.get("fiveHour"), cur.get("fiveHourEstimated")),
-                                (tr("周", "wk"), cur.get("weekly"), cur.get("weeklyEstimated"))):
-                label(bars, lab, 8, color=MUTED, bg=foot["bg"]).pack(side="left", padx=(0, 4))
-                bar(bars, v, 46, est, bg=foot["bg"]).pack(side="left", padx=(0, 8))
+            label(bars, tr("本周", "Week"), 8, color=MUTED, bg=foot["bg"]).pack(side="left", padx=(0, 4))
+            bar(bars, cur.get("weekly"), 110, cur.get("weeklyEstimated"), bg=foot["bg"]).pack(side="left")
             tk.Frame(foot, bg=BORDER, height=1).pack(fill="x", padx=10, pady=(8, 0))
         st = tk.Frame(foot, bg=foot["bg"])
         st.pack(fill="x")
@@ -514,17 +512,15 @@ class App:
         else:
             label(info, tr("登录后会自动记录邮箱", "Email is recorded after you sign in"), 10, color=MUTED).pack(anchor="w")
         if cur:
-            for lab, v, est in ((tr("每周", "Weekly"), cur.get("weekly"), cur.get("weeklyEstimated")),
-                                (tr("5 小时", "5-hour"), cur.get("fiveHour"), cur.get("fiveHourEstimated"))):
+            for lab, v, est in ((tr("本周已用", "This week"), cur.get("weekly"), cur.get("weeklyEstimated")),):
                 g = tk.Frame(top, bg=CARD)
                 g.pack(side="right", padx=6)
                 ring(g, v, 58, 6, est).pack()
                 label(g, lab, 8, color=MUTED).pack()
             resets = tk.Frame(c, bg=CARD)
             resets.pack(fill="x", padx=20, pady=(0, 14))
-            for lab, r, idle in ((tr("5 小时", "5-hour"), cur.get("fiveHourReset"),
-                                  tr("现在可用", "available now") if cur.get("fiveHour") is not None else tr("暂无数据", "no data")),
-                                 (tr("每周", "Weekly"), cur.get("weeklyReset"), tr("重置时间未知", "reset unknown"))):
+            for lab, r, idle in ((tr("每周", "Weekly"), cur.get("weeklyReset"),
+                                  tr("重置时间未知 · 去「额度」页填一下", "reset unknown · set it on the Usage page")),):
                 line = tk.Frame(resets, bg=CARD)
                 line.pack(anchor="w")
                 label(line, "↻ " + lab, 9, "bold", color=TEXT).pack(side="left")
@@ -561,8 +557,7 @@ class App:
             hd.pack(fill="x", padx=16, pady=(10, 4))
             self._account_grid(hd)
             label(hd, tr("账号", "Account"), 8, "bold", color=MUTED).grid(row=0, column=1, sticky="w")
-            label(hd, tr("5 小时", "5-hour"), 8, "bold", color=MUTED).grid(row=0, column=2, sticky="w")
-            label(hd, tr("每周", "Weekly"), 8, "bold", color=MUTED).grid(row=0, column=3, sticky="w")
+            label(hd, tr("本周已用", "This week"), 8, "bold", color=MUTED).grid(row=0, column=3, sticky="w")
             tk.Frame(lst, bg=BORDER, height=1).pack(fill="x")
         for i, a in enumerate(self.accounts()):
             if i:
@@ -586,7 +581,7 @@ class App:
             sub.append(self.sub_of(a) if not a.get("email") else
                        (tr(f"每周 {r_w['when']} 重置", f"weekly resets {r_w['when']}") if r_w else tr("每周重置时间未知", "weekly reset unknown")))
             label(g, " · ".join(sub), 9, color=MUTED, bg=rowbg).grid(row=1, column=1, sticky="w")
-            for col, (v, est) in ((2, (a.get("fiveHour"), a.get("fiveHourEstimated"))), (3, (a.get("weekly"), a.get("weeklyEstimated")))):
+            for col, (v, est) in ((3, (a.get("weekly"), a.get("weeklyEstimated"))),):
                 f = tk.Frame(g, bg=rowbg)
                 f.grid(row=0, column=col, rowspan=2, sticky="w")
                 bar(f, v, 60, est, bg=rowbg).pack(side="left")
@@ -610,7 +605,7 @@ class App:
         """Same column widths for the header and every row, so the bars line up."""
         g.columnconfigure(0, minsize=42)
         g.columnconfigure(1, weight=1)
-        g.columnconfigure(2, minsize=120)
+        g.columnconfigure(2, minsize=0)
         g.columnconfigure(3, minsize=120)
         g.columnconfigure(4, minsize=70)
 
@@ -633,10 +628,6 @@ class App:
         note.pack(side="left")
         note.bind("<Button-1>", lambda e, acc=a: self.rename(acc))
         specs = [
-            (tr("5 小时额度", "5-hour limit"), a.get("fiveHour"), a.get("fiveHourEstimated"), a.get("fiveHourReset"),
-             tr("下次恢复", "Resets"),
-             tr("现在可用 · 开始使用后 5 小时内恢复", "Available · resets 5 h after you start")
-             if a.get("fiveHour") is not None else tr("暂无数据", "no data")),
             (tr("每周额度", "Weekly limit"), a.get("weekly"), a.get("weeklyEstimated"), a.get("weeklyReset"),
              tr("下次重置", "Resets"),
              tr("重置时间未知 · 碰到一次每周限额后就能算准", "Unknown until the weekly limit is hit once")
@@ -661,6 +652,12 @@ class App:
                 label(b, f"{r['week']} · {r['in']}", 8, color=MUTED, bg="#F8F6F4").pack(anchor="w", padx=10, pady=(1, 8))
             else:
                 label(b, idle, 8, color=MUTED, bg="#F8F6F4", wraplength=300).pack(anchor="w", padx=10, pady=(5, 8))
+        mine = a.get("weeklyResetMine")
+        link = tk.Label(c, text=("📅 " + (tr("重置时间是你填的 · 修改", "You set this reset time · Edit") if mine else
+                                         tr("照 Claude「设置 → 用量」填重置时间", "Copy the reset time from Claude's Settings → Usage"))),
+                        font=font(8), fg=BRAND, bg=CARD, cursor="hand2")
+        link.pack(anchor="w", padx=14, pady=(0, 6))
+        link.bind("<Button-1>", lambda e, acc=a: self.set_weekly(acc))
         foot = tk.Frame(c, bg=CARD)
         foot.pack(fill="x", padx=14, pady=(0, 10))
         label(foot, (tr("Claude 记录于 ", "Recorded ") + short_time(a.get("updatedAt"))) if a.get("updatedAt")
@@ -674,7 +671,7 @@ class App:
 
     def page_usage(self, p):
         self.header(p, tr("额度", "Usage"),
-                    tr("每个账号的 5 小时额度和每周额度，以及下一次重置时间", "5-hour and weekly limits, and when each resets"),
+                    tr("每个账号本周用了多少、什么时候重置", "How much of each account's week is used, and when it resets"),
                     (tr("⟳ 刷新", "⟳ Refresh"), self.refresh))
         if not self.accounts():
             c = card(p)
@@ -844,43 +841,6 @@ class App:
 
         self.reminders_card(p, cfg_path)
 
-        ex = (self.usage or {}).get("exact") or {}
-        e = card(p)
-        e.pack(fill="x", pady=(SP_L, 0))
-        r3 = tk.Frame(e, bg=CARD)
-        r3.pack(fill="x", padx=16, pady=12)
-        t3 = tk.Frame(r3, bg=CARD)
-        t3.pack(side="left", fill="x", expand=True)
-        label(t3, tr("精确模式（读取官方额度）", "Exact mode (official usage)"), 10, "bold").pack(anchor="w")
-        label(t3, tr("开启后，在你用过 Claude 之后（最多 10 分钟一次、每天最多 60 次），用 Claude Code 自己保存的登录凭证向 Anthropic 查询一次当前账号的额度（与 /usage 同一接口）。凭证只用于这次查询，不保存、不刷新。开启时锁定当前网络，断网不查询，出口 IP 或网络一变就自动关闭。只覆盖命令行版 Claude Code 登录的那个号。",
-                     "Every 5 minutes, uses Claude Code's stored sign-in to ask Anthropic for the signed-in account's usage (same endpoint as /usage). The credential is used for that request only. Covers the Claude Code CLI account."),
-              9, color=MUTED, wraplength=520).pack(anchor="w")
-        if ex.get("enabled"):
-            msg = {"no_credentials": tr("没找到 Claude Code 的登录：运行 claude 登录一次。", "No Claude Code sign-in found."),
-                   "token_expired": tr("登录已过期：打开一次 Claude Code 即可续期。", "Sign-in expired: open Claude Code once."),
-                   "http_429": tr("查询太频繁，已暂停 30 分钟。", "Too many requests — paused 30 min."),
-                   "network": tr("网络连接失败，稍后自动重试。", "Network error — will retry."),
-                   "offline": tr("现在没联网，暂不查询（不发送任何请求）。", "Offline — nothing is sent."),
-                   "daily_cap": tr("今天已查询 60 次，明天继续。", "60 reads today — continuing tomorrow.")}.get(ex.get("error") or "", "")
-            ok_txt = tr("已连接：", "Connected: ") + str(ex.get("email") or "?") + (
-                (tr(" · 上次更新 ", " · updated ") + short_time(ex.get("lastOk"))) if ex.get("lastOk") else "")
-            label(t3, ok_txt if ex.get("ok") else (msg or tr("读取失败：", "Read failed: ") + str(ex.get("error"))),
-                  9, color="#3E9B52" if ex.get("ok") else "#C9772E").pack(anchor="w", pady=(4, 0))
-            label(t3, tr("网络已锁定：", "Network locked: ") + str(ex.get("lockedIp") or "—") +
-                  tr(f" · 今天查询 {ex.get('count') or 0} 次（上限 60）· 出口 IP/网关/代理/VPN 一变就自动关闭",
-                     f" · {ex.get('count') or 0} reads today (max 60) · turns off if the egress IP/gateway/proxy/VPN changes"),
-                  8, color=FAINT, wraplength=520).pack(anchor="w")
-        elif ex.get("autoOffAt") and ex.get("error"):
-            reason = tr("网络环境变了，为避免风控已自动关闭。", "Network changed — turned off to stay safe.") if ex.get("error") == "env_changed" \
-                else tr("连续出错，已自动关闭。", "Repeated errors — turned off.")
-            label(t3, tr("已在 ", "Turned off at ") + short_time(ex.get("autoOffAt")) + tr(" 自动关闭：", ": ") + reason +
-                  tr(" 确认网络稳定后可以重新开启。", " Turn it back on once your network is stable."),
-                  9, color="#C9772E", wraplength=520).pack(anchor="w", pady=(4, 0))
-        on = bool(ex.get("enabled"))
-        button(r3, tr("关闭", "Turn off") if on else tr("开启", "Turn on"),
-               lambda: self.run_action(["live", "--enable", "off" if on else "on", "--json"] + ([] if on else ["--force"])),
-               primary=not on).pack(side="right")
-
         d = card(p)
         d.pack(fill="x", pady=(SP_L, 0))
         for title, path, btn, cmd in (
@@ -930,7 +890,7 @@ class App:
                  tr("一换号就弹系统通知：现在是哪个邮箱、对话要不要恢复、这个号的额度用了多少。",
                     "A notification as soon as you switch: which email, whether chats need restoring, how much is used.")),
                 ("notify_quota", tr("额度提醒", "Usage reminder"),
-                 tr(f"当前账号的 5 小时或每周额度用到 {limit}% 时提醒一次，并告诉你什么时候恢复。",
+                 tr(f"当前账号的每周额度用到 {limit}% 时提醒一次，并告诉你什么时候重置。",
                     f"Tells you once when the signed-in account reaches {limit}% of a limit, and when it resets."))]
         for i, (key, title, detail) in enumerate(rows):
             if i:
@@ -1084,6 +1044,51 @@ class App:
                                       initialvalue=a.get("name") if a.get("named") else "", parent=self.root)
         if name is not None:
             self.run_action(["usage", "--rename", a["org"], name.strip()])
+
+    def set_weekly(self, a):
+        """Weekday + time copied from Claude's Settings → Usage; repeats every week."""
+        days = [tr(d_zh, d_en) for d_zh, d_en in (("周一", "Monday"), ("周二", "Tuesday"), ("周三", "Wednesday"),
+                ("周四", "Thursday"), ("周五", "Friday"), ("周六", "Saturday"), ("周日", "Sunday"))]
+        mine = a.get("weeklyResetMine") or {}
+        win = tk.Toplevel(self.root)
+        win.title(tr("每周重置时间", "Weekly reset"))
+        win.configure(bg=CARD)
+        win.transient(self.root)
+        win.resizable(False, False)
+        label(win, a.get("email") or self.title_of(a), 10, "bold").pack(anchor="w", padx=20, pady=(16, 4))
+        label(win, tr("用这个号登录 Claude，打开「设置 → 用量」，把每周额度下面写的重置时间照着填进来。之后每周自动顺延。",
+                      "Signed in with this account, open Claude's Settings → Usage and copy the weekly reset time. It repeats every week."),
+              9, color=MUTED, wraplength=360).pack(anchor="w", padx=20)
+        row = tk.Frame(win, bg=CARD)
+        row.pack(anchor="w", padx=20, pady=12)
+        day = tk.StringVar(value=days[int(mine.get("dow", 0))])
+        tk.OptionMenu(row, day, *days).pack(side="left")
+        hh, mm = (mine.get("hm") or "12:00").split(":")
+        h = tk.Spinbox(row, from_=0, to=23, width=3, format="%02.0f")
+        h.delete(0, "end"); h.insert(0, hh)
+        h.pack(side="left", padx=(10, 2))
+        label(row, ":", 10).pack(side="left")
+        m = tk.Spinbox(row, from_=0, to=59, width=3, format="%02.0f")
+        m.delete(0, "end"); m.insert(0, mm)
+        m.pack(side="left", padx=(2, 0))
+        btns = tk.Frame(win, bg=CARD)
+        btns.pack(fill="x", padx=20, pady=(0, 16))
+
+        def save():
+            try:
+                hm = f"{int(h.get()):02d}:{int(m.get()):02d}"
+            except ValueError:
+                return
+            win.destroy()
+            self.run_action(["usage", "--set-weekly", a["org"], str(days.index(day.get())), hm])
+
+        def clear():
+            win.destroy()
+            self.run_action(["usage", "--clear-weekly", a["org"]])
+        button(btns, tr("保存", "Save"), save, primary=True).pack(side="right")
+        button(btns, tr("取消", "Cancel"), win.destroy).pack(side="right", padx=8)
+        if mine:
+            button(btns, tr("清除", "Clear"), clear).pack(side="left")
 
     def remove_account(self, a):
         who = a.get("email") or self.title_of(a)

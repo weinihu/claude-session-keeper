@@ -296,13 +296,32 @@ def data_path_ready():
 
 
 def current_org(acc=None):
-    """The org the app last used for this account, from its own config (None if unknown)."""
+    """The org of this account (default: the one signed in now), from Claude's own records only:
+    its config, its account:org list, and Claude Code's record of the signed-in account."""
     cfg = load_json(APP_CONFIG, {}) or {}
     acc = acc or cfg.get("lastKnownAccountUuid")
     for v in cfg.values():
         if isinstance(v, dict) and v.get("accountUuid") == acc and v.get("orgUuid"):
             return v["orgUuid"]
-    return None
+    return account_org_map().get(acc)
+
+
+def account_org_map():
+    """accountUuid -> orgUuid pairs Claude itself wrote down (never guessed)."""
+    out = {}
+    if APP_DIR:
+        resets = load_json(os.path.join(APP_DIR, "cowork-memory-resets.json"), {}) or {}
+        for k in resets if isinstance(resets, dict) else []:
+            a, _, o = str(k).partition(":")
+            if a and o:
+                out[a] = o
+    try:
+        i = _identity_from(CLAUDE_JSON)
+    except NameError:
+        i = None
+    if i and i.get("account"):
+        out[i["account"]] = i["org"]
+    return out
 
 
 def _folder_activity(folder):
@@ -1125,7 +1144,6 @@ def _auto_pass(args):
     vault = cmd_backup(args, quiet=True)
     usage = None
     try:
-        fetch_live_usage()
         usage = usage_data()
         quota_alerts(usage, cfg)
     except Exception:
@@ -1176,8 +1194,9 @@ def _auto_pass(args):
 def _usage_line(a):
     def pct(v):
         return "?" if v is None else f"{v}%"
-    return T(f"5 小时已用 {pct(a.get('fiveHour'))} · 每周已用 {pct(a.get('weekly'))}",
-             f"5-hour {pct(a.get('fiveHour'))} used · weekly {pct(a.get('weekly'))} used")
+    r = a.get("weeklyReset") or {}
+    return (T(f"本周已用 {pct(a.get('weekly'))}", f"{pct(a.get('weekly'))} of this week used")
+            + (T(f" · {r['when']} 重置", f" · resets {r['when']}") if r.get("when") else ""))
 
 
 def cmd_notify_test(args):
@@ -1223,8 +1242,7 @@ def quota_alerts(usage, cfg):
     now = int(time.time() * 1000)
     sent = {k: v for k, v in sent.items() if now - v < 8 * 86400 * 1000}
     changed = False
-    for key, label_zh, label_en, reset in (("fiveHour", "5 小时额度", "5-hour limit", "fiveHourReset"),
-                                           ("weekly", "每周额度", "weekly limit", "weeklyReset")):
+    for key, label_zh, label_en, reset in (("weekly", "每周额度", "weekly limit", "weeklyReset"),):
         v = cur.get(key)
         if v is None or v < limit:
             continue
@@ -1557,7 +1575,10 @@ def usage_data(now_ms=None):
         u = x.get("u") or {}
         if "fh" in u or "sd" in u:
             by_org.setdefault(x["org"], []).append(x)
-    current = samples[-1]["org"] if samples else (_identity_from(CLAUDE_JSON) or {}).get("org")
+    # who is signed in right now, from Claude's own config; old records only as a last resort
+    current = current_org() or (samples[-1]["org"] if samples else (_identity_from(CLAUDE_JSON) or {}).get("org"))
+    if current and current not in by_org:
+        by_org[current] = []
     for org in names:
         if names[org].get("email") and org not in by_org:
             by_org[org] = []
@@ -1603,7 +1624,8 @@ def usage_data(now_ms=None):
                 a -= WEEK
             sd_reset, sd_exact = a, True
             if t < a - WEEK <= now:                         # the week rolled over after the last sample
-                sd_now, sd_est = None, True
+                # an account nobody has signed in to since then starts the new week at 0
+                sd_now, sd_est = (None if org == current else 0), True
         elif sd is not None:
             start, prev = None, None
             for y in xs:
@@ -1621,6 +1643,14 @@ def usage_data(now_ms=None):
                     sd_reset += WEEK
                     sd_now, sd_est = 0, True
 
+        # ---- the weekly reset you copied from Claude's usage page wins over any estimate
+        mine = (names.get(org) or {}).get("weeklyReset")
+        if isinstance(mine, dict) and "dow" in mine and "hm" in mine:
+            r = next_weekly(mine["dow"], mine["hm"], now)
+            if sd_reset is None or not sd_exact or abs(r - sd_reset) > 30 * 60000:
+                if sd_now is not None and t < r - WEEK <= now:
+                    sd_now, sd_est = 0, True
+                sd_reset, sd_exact = r, True
         # ---- exact numbers from Claude Code's statusline win over everything above
         off = official.get(org)
         if off and off["t"] >= t:
@@ -1653,6 +1683,7 @@ def usage_data(now_ms=None):
             "fiveHour": fh_now, "fiveHourEstimated": fh_est, "fiveHourResetAt": fh_reset, "fiveHourResetExact": fh_exact,
             "weekly": sd_now, "weeklyEstimated": sd_est, "weeklyResetAt": sd_reset, "weeklyResetExact": sd_exact,
             "fiveHourReset": reset_parts(fh_reset, fh_exact), "weeklyReset": reset_parts(sd_reset, sd_exact),
+            "weeklyResetMine": (names.get(org) or {}).get("weeklyReset"),
             "samples": len(xs),
         })
     out.sort(key=lambda a: (not a["current"], (a["email"] or "~" + a["name"]).lower()))
@@ -1662,12 +1693,22 @@ def usage_data(now_ms=None):
     gone = {a["org"] for a in removed}
     out = [a for a in out if a["org"] not in gone]
     live = load_json(LIVE_STATUS, {}) or {}
-    exact = {"enabled": bool(tool_config().get("exact_mode")), "ok": live.get("ok"), "error": live.get("error"),
+    exact = {"enabled": False,      # retired: nothing is ever fetched from the network "ok": live.get("ok"), "error": live.get("error"),
              "detail": live.get("detail"), "email": live.get("email"), "org": live.get("org"),
              "lastOk": live.get("lastOk"), "autoOffAt": live.get("autoOffAt"),
              "lockedIp": _mask_ip((live.get("lock") or {}).get("ip")), "count": live.get("count", 0)}
     return {"now": now, "current": current, "accounts": out, "removed": removed, "source": USAGE_SRC, "exact": exact,
             "sourceFound": os.path.exists(USAGE_SRC)}
+
+
+def next_weekly(dow, hm, now_ms):
+    """Next time it is weekday `dow` (0 = Monday) at local `hm` ("15:00") after now."""
+    h, m = (int(x) for x in str(hm).split(":")[:2])
+    now = dt.datetime.fromtimestamp(now_ms / 1000)
+    d = now.replace(hour=h, minute=m, second=0, microsecond=0) + dt.timedelta(days=(int(dow) - now.weekday()) % 7)
+    if d <= now:
+        d += dt.timedelta(days=7)
+    return int(d.timestamp() * 1000)
 
 
 def reset_parts(ms, exact):
@@ -1715,6 +1756,22 @@ def cmd_usage(args):
         if not name.strip():
             names[org].pop("name", None)
         write_json(ACCOUNTS_FILE, names)
+    if args.set_weekly or args.clear_weekly:
+        org = args.clear_weekly or args.set_weekly[0]
+        names = account_names()
+        rec = names.setdefault(org, {})
+        if args.set_weekly:
+            dow, hm = int(args.set_weekly[1]), args.set_weekly[2]
+            h, m = (int(x) for x in hm.split(":")[:2])
+            if not (0 <= dow <= 6 and 0 <= h <= 23 and 0 <= m <= 59):
+                sys.exit("weekday 0-6 (Monday = 0), time HH:MM")
+            rec["weeklyReset"] = {"dow": dow, "hm": f"{h:02d}:{m:02d}"}
+        else:
+            rec.pop("weeklyReset", None)
+        write_json(ACCOUNTS_FILE, names)
+        if not args.json:
+            print(T("已保存每周重置时间", "Weekly reset saved") if args.set_weekly else T("已清除", "Cleared"))
+            return
     if args.remove or args.unremove:
         org = args.remove or args.unremove
         names = account_names()
@@ -1762,7 +1819,7 @@ LIVE_STATUS = os.path.join(VAULT, "live-status.json")
 USAGE_URL = os.environ.get("CSV_USAGE_URL") or "https://api.anthropic.com/api/oauth/usage"
 LIVE_INTERVAL = 10 * 60 * 1000
 LIVE_DAILY_CAP = 60
-TOOL_VERSION = "1.2.3"
+TOOL_VERSION = "1.3.0"
 
 
 def _cli_credentials():
@@ -2174,6 +2231,9 @@ def main():
     sp.add_argument("--json", action="store_true")
     sp.add_argument("--rename", nargs=2, metavar=("ORG", "NAME"), help="给账号起个名字")
     sp.add_argument("--remove", metavar="ORG", help="remove an account from every list (chats are kept)")
+    sp.add_argument("--set-weekly", nargs=3, metavar=("ORG", "WEEKDAY", "HH:MM"),
+                    help="the weekly reset shown on Claude's usage page (weekday 0 = Monday); repeats every week")
+    sp.add_argument("--clear-weekly", metavar="ORG", help="forget the weekly reset you entered")
     sp.add_argument("--unremove", metavar="ORG", help="bring a removed account back")
     sp = sub.add_parser("live", help="精确模式：读取官方额度（需开启）")
     sp.add_argument("--json", action="store_true")

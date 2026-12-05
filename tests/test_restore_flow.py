@@ -221,12 +221,12 @@ class RestoreFlowTests(unittest.TestCase):
     def test_quota_alert_once_per_window(self):
         now = int(time.time() * 1000)
         (self.app / "plan-usage-history.json").write_text(json.dumps({"version": 2, "samples": [
-            {"t": now - 60000, "org": "orgA", "u": {"fh": 93, "sd": 40}}]}))
+            {"t": now - 60000, "org": "orgA", "u": {"fh": 93, "sd": 92}}]}))
         self.env["CSV_USAGE_SRC"] = str(self.app / "plan-usage-history.json")
         self.run_core("auto")
         notes = self.notes()
         self.assertEqual(len(notes), 1, notes)
-        self.assertIn("5-hour limit: 93% used", notes[0]["title"])
+        self.assertIn("weekly limit: 92% used", notes[0]["title"])   # weekly only; no 5-hour alerts
         self.run_core("auto")
         self.assertEqual(self.notes(), [])
 

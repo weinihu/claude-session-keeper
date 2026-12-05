@@ -7,7 +7,7 @@ cd "$(dirname "$0")"
 ROOT=".."
 NAME="Session Keeper for Claude"
 APP="build/$NAME.app"
-VERSION="${VERSION:-1.2.3}"
+VERSION="${VERSION:-1.3.0}"
 
 rm -rf build && mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 for arch in arm64 x86_64; do

@@ -56,6 +56,9 @@ struct Usage: Decodable {
         let weeklyResetAt: Double?
         let fiveHourReset: Reset?
         let weeklyReset: Reset?
+        /// The weekly reset you copied from Claude's usage page (weekday 0 = Monday).
+        struct Mine: Decodable { let dow: Int; let hm: String }
+        let weeklyResetMine: Mine?
         var id: String { org }
         /// Main line: always the email (falls back to the name only while the email is unknown).
         var title: String { email ?? name }
@@ -122,6 +125,9 @@ final class Model: ObservableObject {
     @Published var refreshedAt: Date?
     @Published var switchTarget: Usage.Account?
     @Published var removeTarget: Usage.Account?
+    @Published var weeklyTarget: Usage.Account?
+    @Published var weeklyDow = 0
+    @Published var weeklyTime = Date()
     @Published var confirmRemove = false
     @Published var showSwitchGuide = false
     @Published var autoRestore = true
@@ -255,6 +261,39 @@ final class Model: ObservableObject {
         let text = renameText.trimmingCharacters(in: .whitespacesAndNewlines)
         _ = await python(["usage", "--rename", org, text])     // empty = delete the note
         showRename = false
+        await loadUsage()
+    }
+
+    func startWeekly(_ a: Usage.Account) {
+        weeklyTarget = a
+        let cal = Calendar.current
+        if let mine = a.weeklyResetMine {
+            weeklyDow = mine.dow
+            let p = mine.hm.split(separator: ":").compactMap { Int($0) }
+            weeklyTime = cal.date(bySettingHour: p.first ?? 0, minute: p.count > 1 ? p[1] : 0, second: 0, of: Date()) ?? Date()
+        } else if let at = a.weeklyResetAt {
+            let d = Date(timeIntervalSince1970: at / 1000)
+            weeklyDow = (cal.component(.weekday, from: d) + 5) % 7      // Sunday = 1 → Monday = 0
+            weeklyTime = d
+        } else {
+            weeklyDow = 0
+            weeklyTime = cal.date(bySettingHour: 12, minute: 0, second: 0, of: Date()) ?? Date()
+        }
+    }
+
+    func saveWeekly() async {
+        guard let org = weeklyTarget?.org else { return }
+        let c = Calendar.current.dateComponents([.hour, .minute], from: weeklyTime)
+        let hm = String(format: "%02d:%02d", c.hour ?? 0, c.minute ?? 0)
+        _ = await python(["usage", "--set-weekly", org, String(weeklyDow), hm])
+        weeklyTarget = nil
+        await loadUsage()
+    }
+
+    func clearWeekly() async {
+        guard let org = weeklyTarget?.org else { return }
+        _ = await python(["usage", "--clear-weekly", org])
+        weeklyTarget = nil
         await loadUsage()
     }
 
@@ -852,6 +891,37 @@ struct ContentView: View {
                    "It disappears from Overview and Usage, and you won't get usage reminders for it.\n\nNo chats are deleted and nothing changes in Claude. Sign in with it again, or use Settings → Removed accounts → Add back, to show it again."))
         }
         .sheet(isPresented: $m.showRename) { noteSheet }
+        .sheet(item: $m.weeklyTarget) { a in weeklySheet(a) }
+    }
+
+    func weeklySheet(_ a: Usage.Account) -> some View {
+        let days = isZH ? ["周一", "周二", "周三", "周四", "周五", "周六", "周日"]
+                        : ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
+        return VStack(alignment: .leading, spacing: Space.m) {
+            Text(L("每周重置时间", "Weekly reset")).font(.title3.bold())
+            Text(a.title).font(.callout).foregroundStyle(.secondary).textSelection(.enabled)
+            Text(L("用这个号登录 Claude，打开「设置 → 用量」，把每周额度下面写的重置时间照着填进来。之后每周自动顺延，不用再改。",
+                   "Signed in with this account, open Claude's Settings → Usage and copy the weekly reset time shown there. It repeats every week."))
+                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            HStack(spacing: Space.m) {
+                Picker("", selection: $m.weeklyDow) {
+                    ForEach(0..<7, id: \.self) { Text(days[$0]).tag($0) }
+                }
+                .labelsHidden().frame(width: 120)
+                DatePicker("", selection: $m.weeklyTime, displayedComponents: .hourAndMinute).labelsHidden()
+            }
+            HStack {
+                if a.weeklyResetMine != nil {
+                    Button(role: .destructive) { Task { await m.clearWeekly() } } label: { Text(L("清除", "Clear")) }
+                }
+                Spacer()
+                Button(L("取消", "Cancel")) { m.weeklyTarget = nil }.keyboardShortcut(.cancelAction)
+                Button(L("保存", "Save")) { Task { await m.saveWeekly() } }
+                    .keyboardShortcut(.defaultAction).buttonStyle(.primary)
+            }
+        }
+        .padding(Space.xxl)
+        .frame(width: 420)
     }
 
     var noteSheet: some View {
@@ -939,10 +1009,8 @@ struct ContentView: View {
                     Text(L("当前账号", "Signed in")).font(.caption2.weight(.semibold)).foregroundStyle(.secondary)
                     Text(u.title).font(.caption.weight(.medium)).lineLimit(1).truncationMode(.middle).help(u.title)
                     HStack(spacing: Space.s) {
-                        Text("5h").font(.caption2).foregroundStyle(.secondary)
-                        Bar(value: u.fiveHour, estimated: u.fiveHourEstimated, width: 44)
-                        Text(L("周", "wk")).font(.caption2).foregroundStyle(.secondary)
-                        Bar(value: u.weekly, estimated: u.weeklyEstimated, width: 44)
+                        Text(L("本周", "Week")).font(.caption2).foregroundStyle(.secondary)
+                        Bar(value: u.weekly, estimated: u.weeklyEstimated, width: 96)
                     }
                 }
                 Divider()
@@ -1044,16 +1112,13 @@ struct ContentView: View {
                     .layoutPriority(1)
                     Spacer(minLength: 12)
                     if let u = currentUsage {
-                        miniGauge(L("5 小时", "5-hour"), u.fiveHour, u.fiveHourEstimated)
-                        miniGauge(L("每周", "Weekly"), u.weekly, u.weeklyEstimated)
+                        miniGauge(L("本周已用", "This week"), u.weekly, u.weeklyEstimated)
                     }
                 }
                 .padding(Space.xl)
                 if let u = currentUsage {
                     VStack(alignment: .leading, spacing: Space.s) {
-                        resetLine(L("5 小时", "5-hour"), u.fiveHourReset,
-                                  u.fiveHour == nil ? L("暂无数据", "no data") : L("现在可用", "available now"))
-                        resetLine(L("每周", "Weekly"), u.weeklyReset, L("重置时间未知", "reset unknown"))
+                        resetLine(L("每周", "Weekly"), u.weeklyReset, L("重置时间未知 · 去「额度」页填一下", "reset unknown · set it on the Usage page"))
                     }
                     .padding(.horizontal, Space.xl).padding(.bottom, Space.l)
                 }
@@ -1102,8 +1167,7 @@ struct ContentView: View {
                     } else {
                         HStack(spacing: Space.m) {
                             Text(L("账号", "Account")).frame(maxWidth: .infinity, alignment: .leading).padding(.leading, 42)
-                            Text(L("5 小时", "5-hour")).frame(width: 104, alignment: .leading)
-                            Text(L("每周", "Weekly")).frame(width: 104, alignment: .leading)
+                            Text(L("本周已用", "This week")).frame(width: 104, alignment: .leading)
                             Color.clear.frame(width: 72, height: 1)
                         }
                         .font(.caption2.weight(.semibold)).foregroundStyle(.secondary)
@@ -1139,7 +1203,6 @@ struct ContentView: View {
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            compactBar(a.fiveHour, a.fiveHourEstimated)
             compactBar(a.weekly, a.weeklyEstimated)
             Group {
                 if a.current {
@@ -1205,7 +1268,7 @@ struct ContentView: View {
     var usagePage: some View {
         VStack(alignment: .leading, spacing: Space.xxl) {
             PageHeader(title: L("额度", "Usage"),
-                       subtitle: L("每个账号的 5 小时额度和每周额度，以及下一次重置时间", "5-hour and weekly limits for every account, and when each resets")) {
+                       subtitle: L("每个账号本周用了多少、什么时候重置", "How much of each account's week is used, and when it resets")) {
                 refreshControl
             }
             if let u = m.usage, !u.accounts.isEmpty {
@@ -1268,28 +1331,37 @@ struct ContentView: View {
                     Spacer(minLength: 0)
                 }
                 .padding([.horizontal, .top], Space.s).padding(.bottom, Space.xs)
-                limitBlock(L("5 小时额度", "5-hour limit"), a.fiveHour, a.fiveHourEstimated, a.fiveHourReset,
-                           resetWord: L("下次恢复", "Resets"),
-                           idle: a.fiveHour == nil ? L("暂无数据", "no data")
-                               : L("现在可用 · 开始使用后 5 小时内恢复", "Available · resets 5 h after you start"))
                 limitBlock(L("每周额度", "Weekly limit"), a.weekly, a.weeklyEstimated, a.weeklyReset,
                            resetWord: L("下次重置", "Resets"),
-                           idle: a.weekly == nil ? L("暂无数据", "no data")
-                               : L("重置时间未知 · 碰到一次每周限额后就能算准", "Reset time unknown until the weekly limit is hit once"))
+                           idle: L("重置时间未知", "Reset time unknown"))
+                Button { m.startWeekly(a) } label: {
+                    HStack(spacing: Space.xs) {
+                        Image(systemName: a.weeklyResetMine == nil ? "calendar.badge.plus" : "calendar")
+                        Text(a.weeklyResetMine == nil
+                             ? L("照 Claude「设置 → 用量」填重置时间", "Copy the reset time from Claude's Settings → Usage")
+                             : L("重置时间是你填的 · 修改", "You set this reset time · Edit"))
+                    }
+                    .font(.caption)
+                }
+                .buttonStyle(.borderless).foregroundStyle(brand)
+                .padding(.horizontal, Space.s)
                 HStack {
                     Text(a.updatedAt > 0 ? L("Claude 记录于 ", "Recorded ") + shortTime(a.updatedAt) : L("暂无用量记录", "No usage yet"))
                         .font(.caption2).foregroundStyle(.tertiary).lineLimit(1)
                     Spacer()
-                    if !a.current {
-                        Menu {
-                            Button(L("备注…", "Note…")) { m.startRename(a) }
+                    Menu {
+                        Button(L("备注…", "Note…")) { m.startRename(a) }
+                        Button(L("每周重置时间…", "Weekly reset…")) { m.startWeekly(a) }
+                        if !a.current {
                             Button(L("移除账号…", "Remove account…"), role: .destructive) { m.askRemove(a) }
-                        } label: {
+                        }
+                    } label: {
                             Image(systemName: "ellipsis").font(.system(size: 13, weight: .semibold))
                                 .foregroundStyle(.secondary).frame(width: 24, height: 24)
                         }
-                        .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
-                        .help(L("更多：备注、移除账号（对话不会删除）", "More: note, remove account (chats are kept)"))
+                    .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                    .help(L("更多：备注、重置时间、移除账号", "More: note, reset time, remove account"))
+                    if !a.current {
                         Button { m.switchTo(a) } label: {
                             Label(L("切换到这个号", "Switch to this"), systemImage: "arrow.left.arrow.right")
                         }
@@ -1446,8 +1518,8 @@ struct ContentView: View {
                           Binding(get: { m.notifySwitch }, set: { m.saveSetting("notify_switch", $0) }))
                 Divider()
                 switchRow(L("额度提醒", "Usage reminder"),
-                          L("当前账号的 5 小时或每周额度用到 \(m.quotaAlertAt)% 时提醒一次，并告诉你什么时候恢复。",
-                            "Tells you once when the signed-in account reaches \(m.quotaAlertAt)% of its 5-hour or weekly limit, and when it resets."),
+                          L("当前账号的每周额度用到 \(m.quotaAlertAt)% 时提醒一次，并告诉你什么时候重置。",
+                            "Tells you once when the signed-in account reaches \(m.quotaAlertAt)% of its weekly limit, and when it resets."),
                           Binding(get: { m.notifyQuota }, set: { m.saveSetting("notify_quota", $0) }))
                 if m.notifyQuota {
                     Stepper(value: Binding(get: { m.quotaAlertAt }, set: { m.saveSetting("quota_alert_at", $0) }), in: 50...99, step: 5) {
@@ -1622,7 +1694,6 @@ struct ContentView: View {
             }
             Text(L("提醒", "Reminders")).font(TypeScale.section).padding(.bottom, -Space.m)
             remindersCard
-            exactModeCard
             Card {
                 HStack(spacing: Space.m) {
                     Image(systemName: "folder").font(.system(size: 18)).foregroundStyle(brand)

@@ -28,8 +28,8 @@ They aren't actually gone. The transcripts are still on disk. Claude just keeps 
 ## What it does
 
 - **One click after switching:** a few seconds after you sign in to another account, a prompt asks *"You switched accounts. Restore now?"*. Click it and every previous chat shows up in the sidebar, ready to continue. Your projects are still there.
-- **Reminders:** a system notification the moment you switch accounts (which email you're on, whether chats need restoring, how much of its limits is used), and once when the signed-in account reaches 90% of its 5-hour or weekly limit. Restoring never cuts off a chat that is still answering. Both can be turned off in Settings → Reminders.
-- **Usage for every account:** see each account's **email**, **5-hour** and **weekly** limit usage, and estimated reset times in one list, so you always know which account to switch to. You can also name accounts, like "Work" or "Personal". The numbers come from the usage the Claude app already records on your Mac; nothing is fetched online.
+- **Reminders:** a system notification the moment you switch accounts (which email you're on, whether chats need restoring, how much of its limits is used), and once when the signed-in account reaches 90% of its weekly limit. Restoring never cuts off a chat that is still answering. Both can be turned off in Settings → Reminders.
+- **Usage for every account:** see each account's **email**, how much of its **weekly** limit is used, and when it resets, in one list, so you always know which account to switch to. You can also name accounts, like "Work" or "Personal". The numbers come from the usage the Claude app already records on your Mac; nothing is fetched online.
 - **Automatic backup every minute:** your chat lists are always saved, even if you sign out without thinking about it. It writes only when something changed, so it uses a few MB.
 - **Deleted stays deleted:** chats you delete in Claude are removed from every account and never come back.
 - **Keep it tidy (optional):** "keep only the newest N chats from the last X days per project", applied on restore and by the **Clean up** button.
@@ -102,16 +102,12 @@ Settings live in `~/.claude/session-vault/config.json`:
 
 <p align="center"><img src="docs/screenshot-usage-en.png" width="720" alt="Usage by account"></p>
 
-The Claude app writes the signed-in account's plan usage to `~/Library/Application Support/Claude/plan-usage-history.json` (5-hour % and weekly %). Session Keeper reads that file, keeps a longer history in the vault, and shows every account side by side:
+Usage is kept deliberately simple:
 
-- **Only the signed-in account updates.** Other accounts show their state from the last time you used them. If that was more than 5 hours ago, the 5-hour limit is shown as reset (estimated).
-- **Reset times are estimates.** The 5-hour reset comes from when continuous usage started. The weekly reset is 7 days after the first usage following a reset.
-- **Emails** come from the account info Claude Code keeps in `~/.claude.json` (never the token). Each account's email is recorded the first time you sign in to it and stays on your Mac.
-- **Refresh** re-reads the local file. To update another account, sign in to it and use Claude as usual.
+- **Which account is signed in.** Read straight from Claude's own records (account, organization and email in `config.json` and `~/.claude.json`), updated within seconds of a switch — no guessing.
+- **How much of the week is used, and when it resets.** The percentage is what the Claude app records in `plan-usage-history.json`; only the signed-in account updates, others show their last value and drop to 0 after their reset. The reset time is Claude's own when it reported one, otherwise an estimate. **Most accurate:** signed in with that account, open Claude's Settings → Usage and copy the weekly reset time into Session Keeper (the card's "Copy the reset time" link); it then repeats every week.
 
-By default it never calls Anthropic's servers and never reads tokens; it only shows what Claude already recorded.
-
-**Exact mode (opt-in):** in Settings you can turn on *Exact mode*. After you've used Claude (at most every 10 minutes, 60 times a day) it uses the sign-in Claude Code already stores to ask Anthropic for the signed-in account's usage — the same endpoint Claude Code's own `/usage` uses — so percentages and reset times are official. The credential is used for that request only (never stored, refreshed or sent elsewhere). It locks to your current network: nothing is sent offline, and it turns itself off if the egress IP, gateway, proxy or VPN changes, or after repeated errors; and it covers the account the Claude Code **CLI** is signed in to. The endpoint is undocumented and may change.
+Session Keeper never goes online, never reads tokens and never sends anything to Anthropic.
 
 ## Build from source
 

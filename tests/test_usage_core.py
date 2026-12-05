@@ -73,6 +73,26 @@ class UsageCoreTests(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         return r.stdout
 
+    def test_current_account_comes_from_claudes_config(self):
+        # the newest usage record is B's, but Claude says A is signed in now (e.g. right after a switch)
+        cfg = Path(self.env["CSV_APP_CONFIG"])
+        cfg.write_text(json.dumps({"lastKnownAccountUuid": "acc",
+                                   "sshTransportFlagLastAnswer": {"accountUuid": "acc", "orgUuid": "org-a"}}))
+        acc = self.usage()
+        self.assertTrue(acc["org-a"]["current"])
+        self.assertFalse(acc["org-b"]["current"])
+
+    def test_weekly_reset_you_enter_wins_and_repeats(self):
+        self.core("usage", "--set-weekly", "org-b", "0", "15:00")      # Monday 15:00
+        b = self.usage()["org-b"]
+        at = dt.datetime.fromtimestamp(b["weeklyResetAt"] / 1000)
+        self.assertEqual((at.weekday(), at.hour, at.minute), (0, 15, 0))
+        self.assertTrue(b["weeklyResetExact"])
+        self.assertLess(b["weeklyResetAt"] - self.now, 7 * 24 * H + 60000)
+        self.assertEqual(b["weeklyResetMine"], {"dow": 0, "hm": "15:00"})
+        self.core("usage", "--clear-weekly", "org-b")
+        self.assertIsNone(self.usage()["org-b"]["weeklyResetMine"])
+
     def test_remove_and_add_back_an_account(self):
         self.usage()                                        # learns the emails
         self.core("usage", "--remove", "org-a")
