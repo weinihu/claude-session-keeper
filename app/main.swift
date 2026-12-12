@@ -60,6 +60,33 @@ struct Usage: Decodable {
         /// The weekly reset you copied from Claude's usage page (weekday 0 = Monday).
         struct Mine: Decodable { let dow: Int; let hm: String }
         let weeklyResetMine: Mine?
+        /// manual / desktop / cli = confirmed; guess = inferred, confirmed after you sign in to it once
+        let emailSource: String?
+        /// How you pay for this account (typed in by you; card = bank + last 4 digits only).
+        struct Billing: Decodable {
+            struct Suggest: Decodable { let channel: String?; let since: String? }
+            let channel: String?, plan: String?, since: String?, renews: String?, card: String?, note: String?
+            let nextCharge: String?
+            let nextChargeDays: Int?
+            let suggest: Suggest?
+        }
+        let billing: Billing?
+        var emailGuessed: Bool { email != nil && (emailSource == nil || emailSource == "guess") }
+        /// "Apple · Pro · 18 日扣费（还有 5 天）· 招行 1234"
+        var billingLine: String? {
+            guard let b = billing else { return nil }
+            var parts: [String] = []
+            if let c = b.channel { parts.append(c) }
+            if let p = b.plan { parts.append(p) }
+            if let n = b.nextCharge, let d = b.nextChargeDays {
+                let day = n.split(separator: "-").last.map { String(Int($0) ?? 0) } ?? n
+                let when = d == 0 ? L("今天", "today") : d == 1 ? L("明天", "tomorrow") : L("还有 \(d) 天", "in \(d) days")
+                parts.append(L("每月 \(day) 日扣费（\(when)）", "charges on the \(day)th (\(when))"))
+            }
+            if let c = b.card { parts.append(c) }
+            return parts.isEmpty ? nil : parts.joined(separator: " · ")
+        }
+        var chargeSoon: Bool { (billing?.nextChargeDays ?? 99) <= 3 }
         var id: String { org }
         /// Main line: always the email (falls back to the name only while the email is unknown).
         var title: String { email ?? name }
@@ -122,6 +149,15 @@ final class Model: ObservableObject {
     @Published var renameOrg: String?
     @Published var renameText = ""
     @Published var showRename = false
+    @Published var dEmail = ""
+    @Published var dChannel = ""
+    @Published var dPlan = ""
+    @Published var dHasSince = false
+    @Published var dSince = Date()
+    @Published var dHasRenews = false
+    @Published var dRenews = Date()
+    @Published var dCard = ""
+    @Published var dNote = ""
     @Published var refreshing = false
     @Published var refreshedAt: Date?
     @Published var switchTarget: Usage.Account?
@@ -263,9 +299,25 @@ final class Model: ObservableObject {
         await loadUsage()
     }
 
+    static let isoDay: DateFormatter = {
+        let f = DateFormatter(); f.calendar = Calendar(identifier: .gregorian)
+        f.locale = Locale(identifier: "en_US_POSIX"); f.dateFormat = "yyyy-MM-dd"; return f
+    }()
+
     func startRename(_ a: Usage.Account) {
         renameOrg = a.org
         renameText = a.named ? a.name : ""
+        let b = a.billing
+        dEmail = a.email ?? ""
+        dChannel = b?.channel ?? b?.suggest?.channel ?? ""
+        dPlan = b?.plan ?? ""
+        let since = b?.since ?? b?.suggest?.since
+        dHasSince = since != nil
+        dSince = since.flatMap { Model.isoDay.date(from: $0) } ?? Date()
+        dHasRenews = b?.renews != nil
+        dRenews = b?.renews.flatMap { Model.isoDay.date(from: $0) } ?? Date()
+        dCard = b?.card ?? ""
+        dNote = b?.note ?? ""
         showRename = true
     }
 
@@ -273,6 +325,17 @@ final class Model: ObservableObject {
         guard let org = renameOrg else { return }
         let text = renameText.trimmingCharacters(in: .whitespacesAndNewlines)
         _ = await python(["usage", "--rename", org, text])     // empty = delete the note
+        let original = usage?.accounts.first { $0.org == org }?.email ?? ""
+        let email = dEmail.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        var b: [String: String] = [
+            "channel": dChannel, "plan": dPlan, "card": dCard, "note": dNote,
+            "since": dHasSince ? Model.isoDay.string(from: dSince) : "",
+            "renews": dHasRenews ? Model.isoDay.string(from: dRenews) : "",
+        ]
+        if !email.isEmpty && email != original.lowercased() { b["email"] = email }
+        if let data = try? JSONSerialization.data(withJSONObject: b) {
+            _ = await python(["usage", "--set-billing", org], input: String(decoding: data, as: UTF8.self))
+        }
         showRename = false
         await loadUsage()
     }
@@ -1065,33 +1128,88 @@ struct ContentView: View {
 
     var noteSheet: some View {
         let target = m.usage?.accounts.first { $0.org == m.renameOrg }
+        func row<V: View>(_ title: String, @ViewBuilder _ field: () -> V) -> some View {
+            HStack(alignment: .firstTextBaseline, spacing: Space.m) {
+                Text(title).font(.callout).foregroundStyle(.secondary).frame(width: 76, alignment: .trailing)
+                field()
+            }
+        }
         return VStack(alignment: .leading, spacing: Space.m) {
-            Text(L("账号备注", "Account note")).font(.title3.bold())
-            Text(target?.email ?? "").font(.callout).foregroundStyle(.secondary).textSelection(.enabled)
-            TextField(L("例如：工作号（留空 = 删除备注）", "e.g. Work (leave empty to delete)"), text: $m.renameText)
-                .textFieldStyle(.roundedBorder)
-                .onSubmit { Task { await m.saveRename() } }
-            Text(L("只保存在本机。清空后保存，或点「删除备注」，就会删掉。", "Stored on this Mac only. Save it empty, or click Delete note, to remove it."))
+            Text(L("账号资料", "Account details")).font(.title3.bold())
+            Text(L("只保存在这台 Mac 上，不上传。扣费卡只写银行和尾号。", "Kept on this Mac only. For the card, just the bank and last 4 digits."))
                 .font(.caption).foregroundStyle(.secondary)
-            HStack {
-                if target?.named == true {
-                    Button(role: .destructive) { Task { await m.deleteNote() } } label: { Text(L("删除备注", "Delete note")) }
+            row(L("备注名", "Name")) {
+                TextField(L("例如：工作号", "e.g. Work"), text: $m.renameText).textFieldStyle(.roundedBorder)
+            }
+            row(L("邮箱", "Email")) {
+                VStack(alignment: .leading, spacing: 2) {
+                    TextField("name@example.com", text: $m.dEmail).textFieldStyle(.roundedBorder)
+                    if target?.emailGuessed == true {
+                        Text(L("这是推测的。不对就改掉；或者登录一次这个号，会自动确认。", "This is a guess. Fix it here, or sign in to this account once to confirm it."))
+                            .font(.caption2).foregroundStyle(.orange)
+                    }
                 }
+            }
+            row(L("订阅渠道", "Paid via")) {
+                HStack(spacing: Space.s) {
+                    TextField(L("例如：Apple、Google Play、官网", "e.g. Apple, Google Play, claude.ai"), text: $m.dChannel)
+                        .textFieldStyle(.roundedBorder)
+                    Menu(L("选择", "Pick")) {
+                        ForEach(["Apple", "Google Play", L("官网（信用卡）", "claude.ai (card)"), L("代充", "Reseller")], id: \.self) { c in
+                            Button(c) { m.dChannel = c }
+                        }
+                    }
+                    .fixedSize()
+                }
+            }
+            row(L("套餐", "Plan")) {
+                Picker("", selection: $m.dPlan) {
+                    Text(L("未填", "—")).tag("")
+                    ForEach(["Pro", "Max 5x", "Max 20x", "Team"], id: \.self) { Text($0).tag($0) }
+                }
+                .labelsHidden().pickerStyle(.segmented)
+            }
+            row(L("订阅日期", "Subscribed")) {
+                Toggle("", isOn: $m.dHasSince).labelsHidden()
+                DatePicker("", selection: $m.dSince, displayedComponents: .date).labelsHidden().disabled(!m.dHasSince)
+            }
+            row(L("下次扣费", "Next charge")) {
+                Toggle("", isOn: $m.dHasRenews).labelsHidden()
+                DatePicker("", selection: $m.dRenews, displayedComponents: .date).labelsHidden().disabled(!m.dHasRenews)
+                Text(L("之后每月同一天", "then monthly")).font(.caption).foregroundStyle(.secondary)
+            }
+            row(L("扣费卡", "Card")) {
+                TextField(L("例如：招行 1234", "e.g. Chase 1234"), text: $m.dCard).textFieldStyle(.roundedBorder)
+            }
+            row(L("其它", "Notes")) {
+                TextField(L("例如：苹果 20 刀买的", "anything else"), text: $m.dNote).textFieldStyle(.roundedBorder)
+            }
+            HStack {
                 Spacer()
                 Button(L("取消", "Cancel")) { m.showRename = false }.keyboardShortcut(.cancelAction)
                 Button(L("保存", "Save")) { Task { await m.saveRename() } }
                     .keyboardShortcut(.defaultAction).buttonStyle(.primary)
             }
+            .padding(.top, Space.s)
         }
         .padding(Space.xxl)
-        .frame(width: 420)
+        .frame(width: 520)
+    }
+
+    var guessTag: some View {
+        Text(L("推测", "guess"))
+            .font(.system(size: 9, weight: .semibold))
+            .padding(.horizontal, 5).padding(.vertical, 1)
+            .background(Capsule().fill(Color.orange.opacity(0.15))).foregroundStyle(.orange)
+            .help(L("这个邮箱是推测的：登录一次这个号就会确认，也可以在「账号资料」里改。",
+                    "This email is a guess: sign in to this account once to confirm it, or fix it in Account details."))
     }
 
     func noteChip(_ a: Usage.Account) -> some View {
         Button { m.startRename(a) } label: {
             HStack(spacing: Space.xs) {
                 Image(systemName: a.note == nil ? "plus" : "tag").font(.system(size: 9, weight: .semibold))
-                Text(a.note ?? L("备注", "Note")).font(.caption.weight(.medium)).lineLimit(1)
+                Text(a.note ?? L("资料", "Details")).font(.caption.weight(.medium)).lineLimit(1)
             }
             .padding(.horizontal, Space.s).padding(.vertical, 2)
             .background(Capsule().fill(a.note == nil ? Color.secondary.opacity(0.10) : brand.opacity(0.12)))
@@ -1330,6 +1448,7 @@ struct ContentView: View {
                 HStack(spacing: Space.s) {
                     Text(a.title).font(.callout.weight(.medium)).lineLimit(1).truncationMode(.tail)
                         .textSelection(.enabled)
+                    if a.emailGuessed { guessTag }
                     if a.current { Tag(text: L("当前", "Current")) }
                 }
                 HStack(spacing: Space.xs) {
@@ -1340,6 +1459,12 @@ struct ContentView: View {
                     Text(a.email == nil ? a.subtitle
                          : (a.weeklyReset.map { L("每周 \($0.when) 重置", "weekly resets \($0.when)") } ?? L("每周重置时间未知", "weekly reset unknown")))
                         .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                    if let d = a.billing?.nextChargeDays {
+                        Text("·").font(.caption).foregroundStyle(.tertiary)
+                        Text(d == 0 ? L("今天扣费", "charges today") : L("\(d) 天后扣费", "charges in \(d)d"))
+                            .font(.caption.weight(a.chargeSoon ? .semibold : .regular))
+                            .foregroundStyle(a.chargeSoon ? Color.orange : Color.secondary).lineLimit(1)
+                    }
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -1357,7 +1482,7 @@ struct ContentView: View {
         .background(a.current ? brand.opacity(0.05) : .clear)
         .contentShape(Rectangle())
         .contextMenu {
-            Button(L("备注…", "Note…")) { m.startRename(a) }
+            Button(L("账号资料…", "Account details…")) { m.startRename(a) }
             if !a.current {
                 Button(L("移除账号…", "Remove account…"), role: .destructive) { m.askRemove(a) }
             }
@@ -1462,8 +1587,11 @@ struct ContentView: View {
                 HStack(alignment: .top, spacing: Space.m) {
                     Avatar(name: a.avatarText, size: 34)
                     VStack(alignment: .leading, spacing: 3) {
-                        Text(a.title).font(TypeScale.cardTitle).lineLimit(1).truncationMode(.tail)
-                            .textSelection(.enabled).help(a.title)
+                        HStack(spacing: Space.xs) {
+                            Text(a.title).font(TypeScale.cardTitle).lineLimit(1).truncationMode(.tail)
+                                .textSelection(.enabled).help(a.title)
+                            if a.emailGuessed { guessTag }
+                        }
                         HStack(spacing: Space.s) {
                             if a.current { Tag(text: L("当前登录", "Signed in")) }
                             noteChip(a)
@@ -1486,12 +1614,23 @@ struct ContentView: View {
                 }
                 .buttonStyle(.borderless).foregroundStyle(brand)
                 .padding(.horizontal, Space.s)
+                Button { m.startRename(a) } label: {
+                    HStack(alignment: .top, spacing: Space.xs) {
+                        Image(systemName: "creditcard")
+                        Text(a.billingLine ?? L("添加订阅信息：渠道、扣费日、扣费卡", "Add billing: channel, charge date, card"))
+                            .multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
+                    }
+                    .font(.caption.weight(a.chargeSoon ? .semibold : .regular))
+                }
+                .buttonStyle(.borderless)
+                .foregroundStyle(a.chargeSoon ? Color.orange : (a.billingLine == nil ? Color.secondary : Color.primary))
+                .padding(.horizontal, Space.s)
                 HStack {
                     Text(a.updatedAt > 0 ? L("Claude 记录于 ", "Recorded ") + shortTime(a.updatedAt) : L("暂无用量记录", "No usage yet"))
                         .font(.caption2).foregroundStyle(.tertiary).lineLimit(1)
                     Spacer()
                     Menu {
-                        Button(L("备注…", "Note…")) { m.startRename(a) }
+                        Button(L("账号资料…", "Account details…")) { m.startRename(a) }
                         Button(L("每周重置时间…", "Weekly reset…")) { m.startWeekly(a) }
                         if !a.current {
                             Button(L("移除账号…", "Remove account…"), role: .destructive) { m.askRemove(a) }

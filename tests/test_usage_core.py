@@ -120,6 +120,58 @@ class UsageCoreTests(unittest.TestCase):
         self.assertEqual(json.loads(r.stdout)["org"], "org-b")
         self.assertEqual(self.usage()["org-b"]["weekly"], 96)
 
+    def signed_in_desktop(self, acc, org, email):
+        app = Path(self.env["CSV_APP_DIR"])
+        Path(self.env["CSV_APP_CONFIG"]).write_text(json.dumps(
+            {"lastKnownAccountUuid": acc, "sshTransportFlagLastAnswer": {"accountUuid": acc, "orgUuid": org}}))
+        db = app / "IndexedDB" / "https_claude.ai_0.indexeddb.leveldb"
+        db.mkdir(parents=True, exist_ok=True)
+        blob = (b"\x00junk\x01" + b'{"account":{"uuid":"' + acc.encode() + b'","email_address":"' + email.encode()
+                + b'","memberships":[{"organization":{"uuid":"' + org.encode() + b'"}}]}}\x00')
+        (db / "000004.log").write_bytes(blob)
+
+    def test_desktop_profile_beats_an_old_wrong_guess(self):
+        # an earlier version guessed the wrong email for org-b (what happened on a real Mac)
+        (Path(self.env["CSV_VAULT"]) / "accounts.json").write_text(json.dumps(
+            {"org-b": {"email": "wrong@example.com"}}))
+        self.signed_in_desktop("acc-b", "org-b", "b.real@example.com")
+        acc = self.usage()
+        self.assertEqual(acc["org-b"]["email"], "b.real@example.com")
+        self.assertEqual(acc["org-b"]["emailSource"], "desktop")
+        self.assertTrue(acc["org-b"]["current"])
+        # after switching to A the desktop cache shows A; B's confirmed email is remembered
+        self.signed_in_desktop("acc-a", "org-a", "a@example.com")
+        acc = self.usage()
+        self.assertEqual(acc["org-b"]["email"], "b.real@example.com")
+        self.assertTrue(acc["org-a"]["current"])
+
+    def test_known_emails_are_kept_unless_contradicted(self):
+        (Path(self.env["CSV_VAULT"]) / "accounts.json").write_text(json.dumps(
+            {"org-x": {"email": "x@example.com"}, "org-y": {"email": "b.real@example.com"}}))
+        self.signed_in_desktop("acc-b", "org-b", "b.real@example.com")
+        self.usage()
+        names = json.loads((Path(self.env["CSV_VAULT"]) / "accounts.json").read_text())
+        self.assertEqual(names["org-x"]["email"], "x@example.com")      # nothing says otherwise: kept
+        self.assertNotIn("email", names["org-y"])                       # the desktop app says it's org-b's
+        self.assertEqual(names["org-b"]["email"], "b.real@example.com")
+
+    def test_billing_details_and_email_correction(self):
+        self.usage()
+        page = json.dumps({"channel": "Apple", "plan": "Pro", "since": "2026-10-18", "renews": "2026-11-18",
+                           "card": "招行 6222 0000 1111 1234", "note": "苹果20付的", "email": "B.Fixed@example.com"})
+        r = subprocess.run([sys.executable, str(CORE), "usage", "--set-billing", "org-b"], env=self.env, input=page,
+                           capture_output=True, text=True, encoding="utf-8", timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        b = self.usage()["org-b"]
+        self.assertEqual(b["email"], "b.fixed@example.com")
+        self.assertEqual(b["emailSource"], "manual")
+        self.assertEqual(b["billing"]["card"], "招行 1234")              # never the full number
+        nxt = dt.date.fromisoformat(b["billing"]["nextCharge"])
+        self.assertEqual(nxt.day, 18)
+        self.assertGreaterEqual(nxt, dt.date.today())
+        self.assertLess((nxt - dt.date.today()).days, 32)
+        self.assertEqual(b["billing"]["nextChargeDays"], (nxt - dt.date.today()).days)
+
     def test_remove_and_add_back_an_account(self):
         self.usage()                                        # learns the emails
         self.core("usage", "--remove", "org-a")

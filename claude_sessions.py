@@ -1429,15 +1429,72 @@ def _sample_after(samples, t, within_ms):
     return None
 
 
+_EMAIL_BYTES = re.compile(rb"[A-Za-z0-9._%+\-]{1,64}@[A-Za-z0-9.\-]{1,64}\.[A-Za-z]{2,12}")
+
+
+def desktop_identity():
+    """The account the desktop app is signed in to, with its email, from the app's own cache of
+    its claude.ai profile (the IndexedDB the app rewrites on every sign-in). Only the email and the
+    account/org ids next to it are read — nothing else, nothing sent anywhere. None if unknown."""
+    cfg = load_json(APP_CONFIG, {}) or {}
+    acc = cfg.get("lastKnownAccountUuid")
+    if not acc:
+        return None
+    acc_b = acc.encode()
+    hits = {}
+    base = os.path.dirname(APP_CONFIG)            # the app's data folder (where config.json lives)
+    for path in glob.glob(os.path.join(base, "IndexedDB", "https_claude.ai_*.indexeddb.leveldb", "*")):
+        if not path.endswith((".log", ".ldb")):
+            continue
+        try:
+            data = open(path, "rb").read()
+        except OSError:
+            continue
+        for m in _EMAIL_BYTES.finditer(data):
+            window = data[max(0, m.start() - 600):m.end() + 600]
+            if acc_b in window and b"email" in window:
+                e = m.group().decode("ascii", "replace").lower()
+                hits[e] = hits.get(e, 0) + 1
+    if not hits:
+        return None
+    email = max(hits, key=hits.get)
+    return {"account": acc, "org": current_org(acc), "email": email}
+
+
+EMAIL_RANK = {"manual": 4, "desktop": 3, "cli": 2, "guess": 1}
+
+
 def learn_identities(samples=None, email_events=None):
-    """Work out which email belongs to which organization (account).
-    1. ~/.claude.json and its backups hold (organization, email) as a pair — taken as fact.
-    2. The desktop app writes the signed-in email into every new conversation; the next usage
-       sample the app records (within 30 min) names the organization. Accepted on a clear majority.
-    Stored only in the vault."""
+    """Work out which email belongs to which organization (account), most trustworthy first:
+    1. one you typed in yourself;
+    2. the desktop app's own profile cache for the account signed in right now (see desktop_identity);
+       remembered, so every account you sign in to once is known for good;
+    3. ~/.claude.json and its backups — the command-line Claude Code's account (a true pair, but
+       it does not follow the desktop app);
+    4. a guess from the email the desktop app writes into new conversations and the usage record
+       that follows; replaced as soon as anything above says otherwise.
+    One email belongs to one account. Stored only in the vault."""
     names = account_names()
-    changed = False
-    fixed = {}
+    before = json.dumps(names, sort_keys=True)
+    now = int(time.time() * 1000)
+    claims = {}                                   # org -> (rank, seen, email)
+
+    def claim(org, email, source, seen=0):
+        if not org or not email:
+            return
+        c = (EMAIL_RANK[source], seen, email.lower(), source)
+        if org not in claims or c[:2] > claims[org][:2]:
+            claims[org] = c
+
+    for org, rec in names.items():
+        if isinstance(rec, dict) and rec.get("email"):
+            # what we knew before stays, at its own strength, until something stronger disagrees
+            src = rec.get("emailSource") if rec.get("emailSource") in EMAIL_RANK else "guess"
+            claim(org, rec["email"], src, rec.get("emailSeen", 0))
+    d = desktop_identity()
+    if d and d.get("org"):
+        claim(d["org"], d["email"], "desktop", now)
+        names.setdefault(d["org"], {})["account"] = d["account"]
     found = []
     cur = _identity_from(CLAUDE_JSON)
     if cur:
@@ -1449,8 +1506,7 @@ def learn_identities(samples=None, email_events=None):
                 if i:
                     found.append(i)
     for i in found:
-        if i.get("email"):
-            fixed[i["org"]] = i["email"].lower()
+        claim(i["org"], i.get("email"), "cli", i.get("seen", 0))
 
     if samples is not None and email_events:
         votes = {}
@@ -1459,26 +1515,33 @@ def learn_identities(samples=None, email_events=None):
             if s:
                 votes.setdefault(email, {}).setdefault(s["org"], 0)
                 votes[email][s["org"]] += 1
-        # strongest pairs first, so a stray vote can never take an account from its real owner
         pairs = sorted(((n, email, org) for email, by_org in votes.items() for org, n in by_org.items()),
                        reverse=True)
         for n, email, org in pairs:
             total = sum(votes[email].values())
-            if n >= 2 and n / total >= 0.6 and org not in fixed and email not in fixed.values():
-                fixed[org] = email
+            if n >= 2 and n / total >= 0.6:
+                claim(org, email, "guess", n)
 
-    for org, email in fixed.items():
-        rec = names.setdefault(org, {})
-        if rec.get("email") != email:
-            rec["email"] = email
-            changed = True
-    # an email can only belong to one organization: drop stale duplicates
+    # one email, one account: the strongest claim keeps it
+    owner = {}
+    for org, c in sorted(claims.items(), key=lambda kv: kv[1][:2], reverse=True):
+        if c[2] not in owner:
+            owner[c[2]] = org
     for org, rec in names.items():
-        e = rec.get("email")
-        if e and org not in fixed and e in fixed.values():
-            rec.pop("email")
-            changed = True
-    if changed:
+        c = claims.get(org)
+        if c and owner.get(c[2]) == org:
+            rec["email"], rec["emailSource"] = c[2], c[3]
+            if c[3] == "desktop":
+                rec["emailSeen"] = c[1]
+        elif rec.get("email") and rec.get("emailSource") != "manual":
+            rec.pop("email", None)                 # contradicted, or only an old guess
+            rec.pop("emailSource", None)
+    for org, c in claims.items():
+        if org not in names and owner.get(c[2]) == org:
+            names[org] = {"email": c[2], "emailSource": c[3]}
+            if c[3] == "desktop":
+                names[org]["emailSeen"] = c[1]
+    if json.dumps(names, sort_keys=True) != before:
         write_json(ACCOUNTS_FILE, names)
     return cur
 
@@ -1690,6 +1753,8 @@ def usage_data(now_ms=None):
             "weekly": sd_now, "weeklyEstimated": sd_est, "weeklyResetAt": sd_reset, "weeklyResetExact": sd_exact,
             "fiveHourReset": reset_parts(fh_reset, fh_exact), "weeklyReset": reset_parts(sd_reset, sd_exact),
             "weeklyResetMine": (names.get(org) or {}).get("weeklyReset"),
+            "emailSource": rec.get("emailSource"),
+            "billing": billing_view(org, rec),
             "samples": len(xs),
         })
     out.sort(key=lambda a: (not a["current"], (a["email"] or "~" + a["name"]).lower()))
@@ -1786,6 +1851,56 @@ def apply_pasted_usage(text, org=None):
     return org, got
 
 
+BILLING_FIELDS = ("channel", "plan", "since", "renews", "card", "note")
+_CHANNELS = {"google_play_subscription": "Google Play", "apple_subscription": "Apple", "app_store_subscription": "Apple",
+             "stripe_subscription": T("官网（信用卡）", "claude.ai (card)")}
+
+
+def _add_months(d, n):
+    import calendar
+    y, m = divmod(d.month - 1 + n, 12)
+    y, m = d.year + y, m + 1
+    return d.replace(year=y, month=m, day=min(d.day, calendar.monthrange(y, m)[1]))
+
+
+def next_charge(billing, today=None):
+    """Next automatic charge: the date you entered, moved on a month at a time once it has passed
+    (or a month after the subscription date). None if neither is known."""
+    today = today or dt.date.today()
+    for key in ("renews", "since"):
+        try:
+            d = dt.date.fromisoformat(str(billing.get(key) or ""))
+        except ValueError:
+            continue
+        start, n = d, 0
+        while d < today or (key == "since" and d == start):
+            n += 1
+            d = _add_months(start, n)
+        return d
+    return None
+
+
+def billing_view(org, rec):
+    """What the apps show about how an account is paid for, plus a suggestion from Claude Code's
+    own account record when it is this account."""
+    b = {k: v for k, v in ((rec or {}).get("billing") or {}).items() if k in BILLING_FIELDS and v}
+    nc = next_charge(b)
+    if nc:
+        b["nextCharge"] = nc.isoformat()
+        b["nextChargeDays"] = (nc - dt.date.today()).days
+    cli = _identity_from(CLAUDE_JSON) or {}
+    if cli.get("org") == org:
+        oa = (load_json(CLAUDE_JSON, {}) or {}).get("oauthAccount") or {}
+        sug = {}
+        if oa.get("billingType"):
+            sug["channel"] = _CHANNELS.get(oa["billingType"], oa["billingType"])
+        if oa.get("subscriptionCreatedAt"):
+            sug["since"] = str(oa["subscriptionCreatedAt"])[:10]
+        if sug:
+            b["suggest"] = sug
+    return b
+
+
 def next_weekly(dow, hm, now_ms):
     """Next time it is weekday `dow` (0 = Monday) at local `hm` ("15:00") after now."""
     h, m = (int(x) for x in str(hm).split(":")[:2])
@@ -1841,6 +1956,43 @@ def cmd_usage(args):
         if not name.strip():
             names[org].pop("name", None)
         write_json(ACCOUNTS_FILE, names)
+    if args.set_billing:
+        raw = sys.stdin.buffer.read().decode("utf-8", errors="replace")
+        try:
+            given = json.loads(raw or "{}")
+        except ValueError:
+            sys.exit("billing: JSON expected on stdin")
+        clean = {}
+        for k in BILLING_FIELDS:
+            v = str(given.get(k) or "").strip()
+            if not v:
+                continue
+            if k in ("since", "renews"):
+                try:
+                    v = dt.date.fromisoformat(v).isoformat()
+                except ValueError:
+                    sys.exit(f"{k}: date YYYY-MM-DD expected")
+            if k == "card":
+                digits = re.sub(r"\D", "", v)
+                if len(digits) > 4:                 # never keep a full card number
+                    v = re.sub(r"\d", "", v).strip() + " " + digits[-4:]
+            clean[k] = v[:200]
+        names = account_names()
+        rec = names.setdefault(args.set_billing, {})
+        if clean:
+            rec["billing"] = clean
+        else:
+            rec.pop("billing", None)
+        email = str(given.get("email") or "").strip().lower()
+        if email and email != rec.get("email"):
+            for o, r in names.items():
+                if o != args.set_billing and r.get("email") == email:
+                    r.pop("email", None); r.pop("emailSource", None)
+            rec["email"], rec["emailSource"] = email, "manual"
+        write_json(ACCOUNTS_FILE, names)
+        if not args.json:
+            print(T("已保存账号资料", "Account details saved"))
+            return
     if args.paste:
         raw = sys.stdin.buffer.read()            # always UTF-8, whatever the console's code page
         try:
@@ -1937,7 +2089,7 @@ LIVE_STATUS = os.path.join(VAULT, "live-status.json")
 USAGE_URL = os.environ.get("CSV_USAGE_URL") or "https://api.anthropic.com/api/oauth/usage"
 LIVE_INTERVAL = 10 * 60 * 1000
 LIVE_DAILY_CAP = 60
-TOOL_VERSION = "1.3.2"
+TOOL_VERSION = "1.4.0"
 
 
 def _cli_credentials():
@@ -2352,6 +2504,8 @@ def main():
     sp.add_argument("--set-weekly", nargs=3, metavar=("ORG", "WEEKDAY", "HH:MM"),
                     help="the weekly reset shown on Claude's usage page (weekday 0 = Monday); repeats every week")
     sp.add_argument("--clear-weekly", metavar="ORG", help="forget the weekly reset you entered")
+    sp.add_argument("--set-billing", metavar="ORG",
+                    help="save how this account is paid for: JSON on stdin with channel, plan, since, renews, card, note (and email to correct it)")
     sp.add_argument("--paste", action="store_true",
                     help="read the text of Claude's Settings -> Usage page from stdin and save it for the signed-in account")
     sp.add_argument("--unremove", metavar="ORG", help="bring a removed account back")

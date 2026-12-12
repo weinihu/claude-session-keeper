@@ -5,6 +5,7 @@ Same pages as the macOS app (Overview, Usage, Chats, Settings), built with tkint
 as a single .exe. All the work is done by the shared core, claude_sessions.py.
 """
 import importlib
+import datetime as dt
 import json
 import locale
 import os
@@ -16,7 +17,7 @@ import threading
 import time
 import webbrowser
 import tkinter as tk
-from tkinter import filedialog, messagebox, simpledialog
+from tkinter import filedialog, messagebox
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT_DIR))
@@ -24,7 +25,7 @@ APPDATA = Path(os.environ.get("APPDATA") or Path.home() / "AppData" / "Roaming")
 SETTINGS_DIR = APPDATA / "SessionKeeper"
 PATHS_FILE = SETTINGS_DIR / "paths.json"
 INSTALL_FILE = SETTINGS_DIR / "install.json"
-VERSION = "1.3.2"
+VERSION = "1.4.0"
 GITHUB_URL = "https://github.com/weinihu/claude-session-keeper"
 AD_URL = "https://tutu8.shop"
 
@@ -624,12 +625,16 @@ class App:
         avatar(top, "?" if not a.get("email") and not a.get("named") else self.title_of(a), 34).pack(side="left", anchor="n")
         t = tk.Frame(top, bg=CARD)
         t.pack(side="left", padx=10, fill="x", expand=True)
-        label(t, self.title_of(a), 10, "bold").pack(anchor="w")
+        tl = tk.Frame(t, bg=CARD)
+        tl.pack(anchor="w")
+        label(tl, self.title_of(a), 10, "bold").pack(side="left")
+        if a.get("email") and a.get("emailSource") in (None, "guess"):
+            tk.Label(tl, text=tr("推测", "guess"), font=font(7, "bold"), fg="#C9772E", bg="#FBEBD9", padx=4).pack(side="left", padx=6)
         chips = tk.Frame(t, bg=CARD)
         chips.pack(anchor="w", pady=(2, 0))
         if cur:
             tag(chips, tr("当前登录", "Signed in")).pack(side="left", padx=(0, 6))
-        note = tk.Label(chips, text=("🏷 " + a["name"]) if a.get("named") else tr("＋ 备注", "＋ Note"), font=font(8),
+        note = tk.Label(chips, text=("🏷 " + a["name"]) if a.get("named") else tr("＋ 资料", "＋ Details"), font=font(8),
                         fg=BRAND if a.get("named") else MUTED, bg=BRAND_SOFT if a.get("named") else "#F1EDE9",
                         padx=6, pady=1, cursor="hand2")
         note.pack(side="left")
@@ -665,6 +670,13 @@ class App:
                         font=font(8), fg=BRAND, bg=CARD, cursor="hand2")
         link.pack(anchor="w", padx=14, pady=(0, 6))
         link.bind("<Button-1>", lambda e, acc=a: self.set_weekly(acc))
+        bl = self.billing_line(a)
+        soon = ((a.get("billing") or {}).get("nextChargeDays") if (a.get("billing") or {}).get("nextChargeDays") is not None else 99) <= 3
+        bill = tk.Label(c, text="💳 " + (bl or tr("添加订阅信息：渠道、扣费日、扣费卡", "Add billing: channel, charge date, card")),
+                        font=font(8, "bold" if soon else "normal"), fg="#C9772E" if soon else (TEXT if bl else MUTED),
+                        bg=CARD, cursor="hand2", wraplength=320, justify="left")
+        bill.pack(anchor="w", padx=14, pady=(0, 6))
+        bill.bind("<Button-1>", lambda e, acc=a: self.rename(acc))
         foot = tk.Frame(c, bg=CARD)
         foot.pack(fill="x", padx=14, pady=(0, 10))
         label(foot, (tr("Claude 记录于 ", "Recorded ") + short_time(a.get("updatedAt"))) if a.get("updatedAt")
@@ -1045,106 +1057,78 @@ class App:
         self.render()
 
     def rename(self, a):
-        name = simpledialog.askstring(tr("账号备注", "Account note"),
-                                      (a.get("email") or "") + "\n\n" +
-                                      tr("输入备注，例如：工作号。\n清空后点确定 = 删除备注。只保存在本机。",
-                                         "Type a note, e.g. Work.\nClear it and press OK to delete it. Stored on this computer only."),
-                                      initialvalue=a.get("name") if a.get("named") else "", parent=self.root)
-        if name is not None:
-            self.run_action(["usage", "--rename", a["org"], name.strip()])
-
-    def paste_card(self, p):
-        """Big, obvious place to paste Claude's usage page."""
-        z = tk.Frame(p, bg=BRAND_SOFT, highlightbackground=BRAND, highlightthickness=1)
-        z.pack(fill="x", pady=(0, SP_L))
-        label(z, "📋", 26, bg=BRAND_SOFT).pack(side="left", padx=(SP_L, SP_M), pady=SP_L)
-        t = tk.Frame(z, bg=BRAND_SOFT)
-        t.pack(side="left", fill="x", expand=True, pady=SP_M)
-        label(t, tr("粘贴 Claude 用量", "Paste Claude's usage"), 13, "bold", bg=BRAND_SOFT).pack(anchor="w")
-        label(t, tr("在 Claude「设置 → 用量」全选复制（Ctrl+A、Ctrl+C），回到这里按 Ctrl+V 或点右边的按钮。",
-                    "In Claude's Settings → Usage, copy the page (Ctrl+A, Ctrl+C), then press Ctrl+V here or click the button."),
-              9, color=MUTED, bg=BRAND_SOFT, wraplength=440).pack(anchor="w", pady=(2, 0))
-        cur = next((a for a in self.accounts() if a.get("current")), None)
-        label(t, tr("记到：", "Saved to: ") + (self.title_of(cur) if cur else tr("当前登录的号", "the signed-in account"))
-              + tr(" · 每周重置时间以后自动顺延", " · the weekly reset repeats on its own"),
-              8, color=FAINT, bg=BRAND_SOFT).pack(anchor="w", pady=(2, 0))
-        b = tk.Button(z, text=tr("  粘贴  Ctrl+V  ", "  Paste  Ctrl+V  "), command=self.paste_usage, font=font(12, "bold"),
-                      fg="white", bg=BRAND, activebackground=BRAND, activeforeground="white", relief="flat",
-                      cursor="hand2", padx=14, pady=8, bd=0)
-        b.pack(side="right", padx=SP_L)
-
-    def paste_usage(self):
-        try:
-            text = self.root.clipboard_get()
-        except tk.TclError:
-            text = ""
-        if not text.strip():
-            messagebox.showinfo(tr("粘贴用量", "Paste usage"),
-                                tr("剪贴板里没有文字。\n\n在 Claude 里打开「设置 → 用量」，全选复制页面文字（Ctrl+A、Ctrl+C），再点一次「粘贴用量」。",
-                                   "No text on the clipboard.\n\nIn Claude, open Settings → Usage, copy the page text (Ctrl+A, Ctrl+C), then click Paste usage again."),
-                                parent=self.root)
-            return
-
-        def work():
-            code, out = run_core(["usage", "--paste"], timeout=60, input=text)
-            def done():
-                messagebox.showinfo(tr("粘贴用量", "Paste usage"), out or str(code), parent=self.root)
-                self.refresh()
-            self.later(done)
-        threading.Thread(target=work, daemon=True).start()
-
-    def set_weekly(self, a):
-        """Weekday + time copied from Claude's Settings → Usage; repeats every week."""
-        days = [tr(d_zh, d_en) for d_zh, d_en in (("周一", "Monday"), ("周二", "Tuesday"), ("周三", "Wednesday"),
-                ("周四", "Thursday"), ("周五", "Friday"), ("周六", "Saturday"), ("周日", "Sunday"))]
-        mine = a.get("weeklyResetMine") or {}
+        """Account details: note name, email (to correct a guess) and how it is paid for."""
+        b = a.get("billing") or {}
+        sug = b.get("suggest") or {}
         win = tk.Toplevel(self.root)
-        win.title(tr("每周重置时间", "Weekly reset"))
+        win.title(tr("账号资料", "Account details"))
         win.configure(bg=CARD)
         win.transient(self.root)
         win.resizable(False, False)
-        label(win, a.get("email") or self.title_of(a), 10, "bold").pack(anchor="w", padx=20, pady=(16, 4))
-        label(win, tr("用这个号登录 Claude，打开「设置 → 用量」，把每周额度下面写的重置时间照着填进来。之后每周自动顺延。",
-                      "Signed in with this account, open Claude's Settings → Usage and copy the weekly reset time. It repeats every week."),
-              9, color=MUTED, wraplength=360).pack(anchor="w", padx=20)
-        row = tk.Frame(win, bg=CARD)
-        row.pack(anchor="w", padx=20, pady=12)
-        day = tk.StringVar(value=days[int(mine.get("dow", 0))])
-        tk.OptionMenu(row, day, *days).pack(side="left")
-        hh, mm = (mine.get("hm") or "12:00").split(":")
-        h = tk.Spinbox(row, from_=0, to=23, width=3, format="%02.0f")
-        h.delete(0, "end"); h.insert(0, hh)
-        h.pack(side="left", padx=(10, 2))
-        label(row, ":", 10).pack(side="left")
-        m = tk.Spinbox(row, from_=0, to=59, width=3, format="%02.0f")
-        m.delete(0, "end"); m.insert(0, mm)
-        m.pack(side="left", padx=(2, 0))
+        label(win, tr("账号资料", "Account details"), 13, "bold").grid(row=0, column=0, columnspan=2, sticky="w", padx=20, pady=(16, 2))
+        label(win, tr("只保存在这台电脑上，不上传。扣费卡只写银行和尾号。", "Kept on this computer only. For the card, just the bank and last 4 digits."),
+              9, color=MUTED).grid(row=1, column=0, columnspan=2, sticky="w", padx=20, pady=(0, 10))
+        fields = [
+            ("name", tr("备注名", "Name"), a.get("name") if a.get("named") else ""),
+            ("email", tr("邮箱", "Email"), a.get("email") or ""),
+            ("channel", tr("订阅渠道", "Paid via"), b.get("channel") or sug.get("channel") or ""),
+            ("plan", tr("套餐", "Plan"), b.get("plan") or ""),
+            ("since", tr("订阅日期", "Subscribed"), b.get("since") or sug.get("since") or ""),
+            ("renews", tr("下次扣费", "Next charge"), b.get("renews") or ""),
+            ("card", tr("扣费卡", "Card"), b.get("card") or ""),
+            ("note", tr("其它", "Notes"), b.get("note") or ""),
+        ]
+        hints = {"channel": tr("Apple / Google Play / 官网 / 代充", "Apple / Google Play / claude.ai / reseller"),
+                 "plan": "Pro / Max 5x / Max 20x", "since": tr("2026-10-18", "2026-10-18"),
+                 "renews": tr("2026-12-18（之后每月同一天）", "2026-12-18 (then monthly)"), "card": tr("招行 1234", "Chase 1234")}
+        entries = {}
+        for r, (key, title, value) in enumerate(fields, start=2):
+            label(win, title, 10, color=MUTED).grid(row=r, column=0, sticky="e", padx=(20, 8), pady=3)
+            e = tk.Entry(win, width=34, font=font(10))
+            e.insert(0, value)
+            e.grid(row=r, column=1, sticky="w", padx=(0, 20), pady=3)
+            entries[key] = e
+            if key in hints:
+                label(win, hints[key], 8, color=FAINT).grid(row=r, column=2, sticky="w", padx=(0, 20))
+        if a.get("email") and a.get("emailSource") in (None, "guess"):
+            label(win, tr("邮箱是推测的：不对就改掉，或者登录一次这个号会自动确认。", "The email is a guess: fix it, or sign in to this account once."),
+                  8, color="#C9772E").grid(row=len(fields) + 2, column=1, columnspan=2, sticky="w")
         btns = tk.Frame(win, bg=CARD)
-        btns.pack(fill="x", padx=20, pady=(0, 16))
+        btns.grid(row=len(fields) + 3, column=0, columnspan=3, sticky="e", padx=20, pady=(10, 16))
 
         def save():
-            try:
-                hm = f"{int(h.get()):02d}:{int(m.get()):02d}"
-            except ValueError:
-                return
+            v = {k: e.get().strip() for k, e in entries.items()}
+            for k in ("since", "renews"):
+                if v[k]:
+                    try:
+                        dt.date.fromisoformat(v[k])
+                    except ValueError:
+                        messagebox.showerror(tr("日期格式不对", "Date format"), tr("请用 2026-12-18 这样的格式。", "Use a date like 2026-12-18."), parent=win)
+                        return
             win.destroy()
-            self.run_action(["usage", "--set-weekly", a["org"], str(days.index(day.get())), hm])
+            payload = {k: v[k] for k in ("channel", "plan", "since", "renews", "card", "note")}
+            if v["email"] and v["email"].lower() != (a.get("email") or "").lower():
+                payload["email"] = v["email"]
 
-        def clear():
-            win.destroy()
-            self.run_action(["usage", "--clear-weekly", a["org"]])
+            def work():
+                run_core(["usage", "--rename", a["org"], v["name"]], timeout=60)
+                run_core(["usage", "--set-billing", a["org"]], timeout=60, input=json.dumps(payload, ensure_ascii=False))
+                self.later(self.refresh)
+            threading.Thread(target=work, daemon=True).start()
         button(btns, tr("保存", "Save"), save, primary=True).pack(side="right")
         button(btns, tr("取消", "Cancel"), win.destroy).pack(side="right", padx=8)
-        if mine:
-            button(btns, tr("清除", "Clear"), clear).pack(side="left")
 
-    def remove_account(self, a):
-        who = a.get("email") or self.title_of(a)
-        if messagebox.askyesno(tr("移除 ", "Remove ") + who + "?",
-                               tr("它会从总览和额度页消失，也不会再收到它的额度提醒。\n\n对话不会删除，Claude 里的账号也不受影响。以后再登录这个号，或在「设置 → 已移除的账号」里点「加回来」，就会重新显示。",
-                                  "It disappears from Overview and Usage, and you won't get usage reminders for it.\n\nNo chats are deleted and nothing changes in Claude. Sign in with it again, or use Settings → Removed accounts → Add back, to show it again."),
-                               parent=self.root):
-            self.run_action(["usage", "--remove", a["org"]])
+    def billing_line(self, a):
+        b = a.get("billing") or {}
+        parts = [x for x in (b.get("channel"), b.get("plan")) if x]
+        if b.get("nextCharge") and b.get("nextChargeDays") is not None:
+            d = b["nextChargeDays"]
+            day = int(b["nextCharge"][-2:])
+            when = tr("今天", "today") if d == 0 else tr("明天", "tomorrow") if d == 1 else tr(f"还有 {d} 天", f"in {d} days")
+            parts.append(tr(f"每月 {day} 日扣费（{when}）", f"charges on the {day}th ({when})"))
+        if b.get("card"):
+            parts.append(b["card"])
+        return " · ".join(parts)
 
     def choose_data_folder(self):
         folder = filedialog.askdirectory(title=tr("选择 Claude 数据文件夹", "Choose Claude data folder"))
