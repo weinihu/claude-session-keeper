@@ -63,13 +63,13 @@ class UsageCoreTests(unittest.TestCase):
 
     def usage(self):
         r = subprocess.run([sys.executable, str(CORE), "usage", "--json"], env=self.env,
-                           capture_output=True, text=True, timeout=60)
+                           capture_output=True, text=True, encoding="utf-8", timeout=60)
         self.assertEqual(r.returncode, 0, r.stderr)
         return {a["org"]: a for a in json.loads(r.stdout)["accounts"]}
 
     def core(self, *args):
         r = subprocess.run([sys.executable, str(CORE), *args], env=self.env,
-                           capture_output=True, text=True, timeout=60)
+                           capture_output=True, text=True, encoding="utf-8", timeout=60)
         self.assertEqual(r.returncode, 0, r.stderr)
         return r.stdout
 
