@@ -1130,6 +1130,99 @@ class App:
             parts.append(b["card"])
         return " · ".join(parts)
 
+    def paste_card(self, p):
+        """Big, obvious place to paste Claude's usage page."""
+        z = tk.Frame(p, bg=BRAND_SOFT, highlightbackground=BRAND, highlightthickness=1)
+        z.pack(fill="x", pady=(0, SP_L))
+        label(z, "📋", 26, bg=BRAND_SOFT).pack(side="left", padx=(SP_L, SP_M), pady=SP_L)
+        t = tk.Frame(z, bg=BRAND_SOFT)
+        t.pack(side="left", fill="x", expand=True, pady=SP_M)
+        label(t, tr("粘贴 Claude 用量", "Paste Claude's usage"), 13, "bold", bg=BRAND_SOFT).pack(anchor="w")
+        label(t, tr("在 Claude「设置 → 用量」全选复制（Ctrl+A、Ctrl+C），回到这里按 Ctrl+V 或点右边的按钮。",
+                    "In Claude's Settings → Usage, copy the page (Ctrl+A, Ctrl+C), then press Ctrl+V here or click the button."),
+              9, color=MUTED, bg=BRAND_SOFT, wraplength=440).pack(anchor="w", pady=(2, 0))
+        cur = next((a for a in self.accounts() if a.get("current")), None)
+        label(t, tr("记到：", "Saved to: ") + (self.title_of(cur) if cur else tr("当前登录的号", "the signed-in account"))
+              + tr(" · 每周重置时间以后自动顺延", " · the weekly reset repeats on its own"),
+              8, color=FAINT, bg=BRAND_SOFT).pack(anchor="w", pady=(2, 0))
+        b = tk.Button(z, text=tr("  粘贴  Ctrl+V  ", "  Paste  Ctrl+V  "), command=self.paste_usage, font=font(12, "bold"),
+                      fg="white", bg=BRAND, activebackground=BRAND, activeforeground="white", relief="flat",
+                      cursor="hand2", padx=14, pady=8, bd=0)
+        b.pack(side="right", padx=SP_L)
+
+    def paste_usage(self):
+        try:
+            text = self.root.clipboard_get()
+        except tk.TclError:
+            text = ""
+        if not text.strip():
+            messagebox.showinfo(tr("粘贴用量", "Paste usage"),
+                                tr("剪贴板里没有文字。\n\n在 Claude 里打开「设置 → 用量」，全选复制页面文字（Ctrl+A、Ctrl+C），再点一次「粘贴用量」。",
+                                   "No text on the clipboard.\n\nIn Claude, open Settings → Usage, copy the page text (Ctrl+A, Ctrl+C), then click Paste usage again."),
+                                parent=self.root)
+            return
+
+        def work():
+            code, out = run_core(["usage", "--paste"], timeout=60, input=text)
+            def done():
+                messagebox.showinfo(tr("粘贴用量", "Paste usage"), out or str(code), parent=self.root)
+                self.refresh()
+            self.later(done)
+        threading.Thread(target=work, daemon=True).start()
+
+    def set_weekly(self, a):
+        """Weekday + time copied from Claude's Settings → Usage; repeats every week."""
+        days = [tr(d_zh, d_en) for d_zh, d_en in (("周一", "Monday"), ("周二", "Tuesday"), ("周三", "Wednesday"),
+                ("周四", "Thursday"), ("周五", "Friday"), ("周六", "Saturday"), ("周日", "Sunday"))]
+        mine = a.get("weeklyResetMine") or {}
+        win = tk.Toplevel(self.root)
+        win.title(tr("每周重置时间", "Weekly reset"))
+        win.configure(bg=CARD)
+        win.transient(self.root)
+        win.resizable(False, False)
+        label(win, a.get("email") or self.title_of(a), 10, "bold").pack(anchor="w", padx=20, pady=(16, 4))
+        label(win, tr("用这个号登录 Claude，打开「设置 → 用量」，把每周额度下面写的重置时间照着填进来。之后每周自动顺延。",
+                      "Signed in with this account, open Claude's Settings → Usage and copy the weekly reset time. It repeats every week."),
+              9, color=MUTED, wraplength=360).pack(anchor="w", padx=20)
+        row = tk.Frame(win, bg=CARD)
+        row.pack(anchor="w", padx=20, pady=12)
+        day = tk.StringVar(value=days[int(mine.get("dow", 0))])
+        tk.OptionMenu(row, day, *days).pack(side="left")
+        hh, mm = (mine.get("hm") or "12:00").split(":")
+        h = tk.Spinbox(row, from_=0, to=23, width=3, format="%02.0f")
+        h.delete(0, "end"); h.insert(0, hh)
+        h.pack(side="left", padx=(10, 2))
+        label(row, ":", 10).pack(side="left")
+        m = tk.Spinbox(row, from_=0, to=59, width=3, format="%02.0f")
+        m.delete(0, "end"); m.insert(0, mm)
+        m.pack(side="left", padx=(2, 0))
+        btns = tk.Frame(win, bg=CARD)
+        btns.pack(fill="x", padx=20, pady=(0, 16))
+
+        def save():
+            try:
+                hm = f"{int(h.get()):02d}:{int(m.get()):02d}"
+            except ValueError:
+                return
+            win.destroy()
+            self.run_action(["usage", "--set-weekly", a["org"], str(days.index(day.get())), hm])
+
+        def clear():
+            win.destroy()
+            self.run_action(["usage", "--clear-weekly", a["org"]])
+        button(btns, tr("保存", "Save"), save, primary=True).pack(side="right")
+        button(btns, tr("取消", "Cancel"), win.destroy).pack(side="right", padx=8)
+        if mine:
+            button(btns, tr("清除", "Clear"), clear).pack(side="left")
+
+    def remove_account(self, a):
+        who = a.get("email") or self.title_of(a)
+        if messagebox.askyesno(tr("移除 ", "Remove ") + who + "?",
+                               tr("它会从总览和额度页消失，也不会再收到它的额度提醒。\n\n对话不会删除，Claude 里的账号也不受影响。以后再登录这个号，或在「设置 → 已移除的账号」里点「加回来」，就会重新显示。",
+                                  "It disappears from Overview and Usage, and you won't get usage reminders for it.\n\nNo chats are deleted and nothing changes in Claude. Sign in with it again, or use Settings → Removed accounts → Add back, to show it again."),
+                               parent=self.root):
+            self.run_action(["usage", "--remove", a["org"]])
+
     def choose_data_folder(self):
         folder = filedialog.askdirectory(title=tr("选择 Claude 数据文件夹", "Choose Claude data folder"))
         if not folder:
